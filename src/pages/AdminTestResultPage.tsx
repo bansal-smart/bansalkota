@@ -69,12 +69,46 @@ const loadLogoDataUrl = async (): Promise<string | null> => {
   }
 };
 
+// Resolve each student's allocated centre (profiles.centre_id -> centres).
+// Chunked so the `.in()` filter never exceeds URL limits on large tests.
+// Failure is non-fatal: the sheet still renders, the Centre column shows "—".
+const fetchCentreLabels = async (userIds: string[]): Promise<Record<string, string>> => {
+  const out: Record<string, string> = {};
+  try {
+    const ids = Array.from(new Set(userIds));
+    const centreOf: Record<string, string> = {};
+    for (let i = 0; i < ids.length; i += 150) {
+      const { data } = await supabase
+        .from("profiles")
+        .select("user_id, centre_id")
+        .in("user_id", ids.slice(i, i + 150));
+      (data ?? []).forEach((p: any) => { if (p.centre_id) centreOf[p.user_id] = p.centre_id; });
+    }
+    const cIds = Array.from(new Set(Object.values(centreOf)));
+    const label: Record<string, string> = {};
+    for (let i = 0; i < cIds.length; i += 150) {
+      const { data } = await supabase
+        .from("centres")
+        .select("id, city, area")
+        .in("id", cIds.slice(i, i + 150));
+      (data ?? []).forEach((c: any) => { label[c.id] = c.area ? `${c.city} (${c.area})` : c.city; });
+    }
+    for (const [uid, cid] of Object.entries(centreOf)) if (label[cid]) out[uid] = label[cid];
+  } catch (e) {
+    console.error("centre lookup failed (non-fatal)", e);
+  }
+  return out;
+};
+
 const AdminTestResultPage = () => {
   const { slug } = useParams<{ slug: string }>();
   const navigate = useNavigate();
   const [test, setTest] = useState<TestRow | null>(null);
   const [rows, setRows] = useState<ResultRow[]>([]);
   const [batchNames, setBatchNames] = useState<string>("");
+  // user_id -> centre label (profiles.centre_id -> centres). Kept out of the
+  // admin_test_result_sheet RPC so that shared function is left untouched.
+  const [centreByUser, setCentreByUser] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [releasing, setReleasing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -115,7 +149,9 @@ const AdminTestResultPage = () => {
     if (rErr) {
       setError(rErr.message);
     } else {
-      setRows((r ?? []) as ResultRow[]);
+      const sheetRows = (r ?? []) as ResultRow[];
+      setRows(sheetRows);
+      setCentreByUser(await fetchCentreLabels(sheetRows.map((x) => x.user_id)));
     }
     // Fetch current exclusions for this test
     const { data: ex } = await supabase
@@ -349,7 +385,7 @@ const AdminTestResultPage = () => {
     : "—";
 
   const buildSheetRows = () => {
-    const header = ["RANK", "ROLL NO", "NAME", "BATCH", ...subjects.map((s) => s.toUpperCase()), "TOTAL", "%AGE"];
+    const header = ["RANK", "ROLL NO", "NAME", "BATCH", "CENTRE", ...subjects.map((s) => s.toUpperCase()), "TOTAL", "%AGE"];
     const body = rows.map((r) => {
       const subjMarks = subjects.map((s) =>
         r.status === "present" ? num(r.subjects?.[s]) : "",
@@ -359,15 +395,16 @@ const AdminTestResultPage = () => {
         r.roll_number ?? "",
         r.full_name ?? "",
         r.batch_code || r.batch_name || "",
+        centreByUser[r.user_id] ?? "",
         ...subjMarks,
         r.status === "present" ? num(r.total_score) : "",
         r.status === "present" ? `${num(r.percentage).toFixed(2)}` : "",
       ];
     });
     const footer = [
-      ["MAX", "", "", "", ...subjects.map((s) => stats.perSubject[s]?.max ?? 0), stats.total.max, ""],
-      ["MIN", "", "", "", ...subjects.map((s) => stats.perSubject[s]?.min ?? 0), stats.total.min, ""],
-      ["AVG", "", "", "", ...subjects.map((s) => stats.perSubject[s]?.avg ?? 0), stats.total.avg, ""],
+      ["MAX", "", "", "", "", ...subjects.map((s) => stats.perSubject[s]?.max ?? 0), stats.total.max, ""],
+      ["MIN", "", "", "", "", ...subjects.map((s) => stats.perSubject[s]?.min ?? 0), stats.total.min, ""],
+      ["AVG", "", "", "", "", ...subjects.map((s) => stats.perSubject[s]?.avg ?? 0), stats.total.avg, ""],
     ];
     return { header, body, footer };
   };
@@ -438,6 +475,7 @@ const AdminTestResultPage = () => {
         1: { halign: "center", cellWidth: 60 },
         2: { halign: "left", cellWidth: 150 },
         3: { halign: "center", cellWidth: 55 },
+        4: { halign: "left", cellWidth: 85 },
       },
       didDrawPage: () => {
         drawHeader();
@@ -666,6 +704,7 @@ const AdminTestResultPage = () => {
         ["Student", r.full_name ?? "—"],
         ["Roll No", r.roll_number ?? "—"],
         ["Batch", r.batch_code || r.batch_name || "—"],
+        ["Centre", centreByUser[r.user_id] ?? "—"],
         ["Date", dateLabel],
         ["Pattern", examLabel],
         ["Max Marks", String(test.total_marks)],
@@ -1022,6 +1061,7 @@ const AdminTestResultPage = () => {
                 <th className="border border-border px-2 py-2 text-left">ROLL NO</th>
                 <th className="border border-border px-2 py-2 text-left">NAME</th>
                 <th className="border border-border px-2 py-2 text-left">BATCH</th>
+                <th className="border border-border px-2 py-2 text-left">CENTRE</th>
                 {subjects.map((s) => (
                   <th key={s} className="border border-border px-2 py-2 text-center">{s.toUpperCase().slice(0, 5)}</th>
                 ))}
@@ -1042,6 +1082,7 @@ const AdminTestResultPage = () => {
                   <td className="border border-border px-2 py-1.5">{r.roll_number ?? "—"}</td>
                   <td className="border border-border px-2 py-1.5 font-medium">{r.full_name ?? "—"}</td>
                   <td className="border border-border px-2 py-1.5">{r.batch_code || r.batch_name || "—"}</td>
+                  <td className="border border-border px-2 py-1.5">{centreByUser[r.user_id] ?? "—"}</td>
                   {subjects.map((s) => (
                     <td key={s} className="border border-border px-2 py-1.5 text-center">
                       {r.status === "present" ? num(r.subjects?.[s]) : ""}
@@ -1076,6 +1117,7 @@ const AdminTestResultPage = () => {
                   <td className="border border-border px-2 py-1.5 uppercase">{k}</td>
                   <td className="border border-border px-2 py-1.5"></td>
                   <td className="border border-border px-2 py-1.5"></td>
+                  <td className="border border-border px-2 py-1.5"></td>
                   {subjects.map((s) => (
                     <td key={s} className="border border-border px-2 py-1.5 text-center">
                       {stats.perSubject[s]?.[k] ?? 0}
@@ -1100,7 +1142,7 @@ const AdminTestResultPage = () => {
               <div>
                 <h3 className="text-base font-bold text-foreground">{activeStudent.full_name ?? "Student"}</h3>
                 <p className="text-xs text-muted-foreground">
-                  Roll {activeStudent.roll_number ?? "—"} · {activeStudent.batch_code || activeStudent.batch_name || "—"} · Rank {activeStudent.rank_label}
+                  Roll {activeStudent.roll_number ?? "—"} · {activeStudent.batch_code || activeStudent.batch_name || "—"} · {centreByUser[activeStudent.user_id] ?? "—"} · Rank {activeStudent.rank_label}
                 </p>
               </div>
               <div className="flex items-center gap-2">
