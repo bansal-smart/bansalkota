@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Search, Check, X, Eye, Loader2, Plus, Pencil, BookOpen, Trash2, GripVertical, Users } from "lucide-react";
+import { Search, Check, X, Eye, Loader2, Plus, Pencil, BookOpen, Trash2, GripVertical, Users, EyeOff, Lock } from "lucide-react";
 import AdminCourseStudentsDialog from "@/components/AdminCourseStudentsDialog";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
@@ -35,6 +35,7 @@ type AdminCourse = {
   slug: string;
   educator_name: string;
   is_published: boolean;
+  is_private?: boolean;
   total_enrolled: number;
   price: number;
   created_at: string;
@@ -57,6 +58,9 @@ const SortableRow = ({
   deleteCourse,
   manageStudents,
   draggable,
+  selected,
+  toggleSelected,
+  toggleVisibility,
 }: {
   c: AdminCourse;
   isSuperAdmin: boolean;
@@ -67,6 +71,9 @@ const SortableRow = ({
   deleteCourse: (c: AdminCourse) => void;
   manageStudents: (c: AdminCourse) => void;
   draggable: boolean;
+  selected: boolean;
+  toggleSelected: (id: string) => void;
+  toggleVisibility: (c: AdminCourse, makePrivate: boolean) => void;
 }) => {
   const isSuperAdminCourse = Boolean(c.is_global) || !c.centre_id || (isCenterAdmin && c.centre_id !== primaryCenterId);
   const isEditable = isSuperAdmin || !isSuperAdminCourse;
@@ -107,6 +114,17 @@ const SortableRow = ({
           <GripVertical className="h-4 w-4" />
         </button>
       </td>
+      {isSuperAdmin && (
+        <td className="px-2 py-3 text-center">
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={() => toggleSelected(c.id)}
+            aria-label={`Select ${c.name}`}
+            className="h-4 w-4"
+          />
+        </td>
+      )}
       <td className="px-4 py-3 font-medium text-foreground">{c.name}</td>
       <td className="px-4 py-3 text-muted-foreground text-xs">{c.educator_name}</td>
       <td className="px-4 py-3 text-center">
@@ -134,6 +152,14 @@ const SortableRow = ({
         >
           {c.is_published ? "Published" : "Draft"}
         </span>
+        {c.is_published && c.is_private && (
+          <span
+            className="ml-1 inline-flex items-center gap-0.5 rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-bold text-violet-600"
+            title="Hidden from the website and store. Only enrolled students can see it."
+          >
+            <Lock className="h-2.5 w-2.5" /> Enrolled only
+          </span>
+        )}
       </td>
       <td className="px-4 py-3 text-center">
         <div className="flex items-center justify-center gap-1">
@@ -202,6 +228,17 @@ const SortableRow = ({
               <X className="h-3.5 w-3.5" />
             </button>
           )}
+          {isSuperAdmin && c.is_published && (
+            <button
+              onClick={() => toggleVisibility(c, !c.is_private)}
+              className={`rounded-md p-1.5 transition-colors ${
+                c.is_private ? "text-violet-600 bg-violet-500/10 hover:bg-violet-500/20" : "text-muted-foreground hover:bg-muted"
+              }`}
+              title={c.is_private ? "Enrolled-only — click to make public again" : "Make enrolled-students-only (hide from website)"}
+            >
+              {c.is_private ? <Lock className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            </button>
+          )}
           {isSuperAdmin && (
             <button
               onClick={() => deleteCourse(c)}
@@ -228,6 +265,7 @@ const AdminCoursesPage = () => {
   const debouncedSearch = useDebouncedValue(search, 300);
   const [savingOrder, setSavingOrder] = useState(false);
   const [reorderMode, setReorderMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [studentsDialog, setStudentsDialog] = useState<{ id: string; name: string } | null>(null);
 
   const sensors = useSensors(
@@ -245,7 +283,7 @@ const AdminCoursesPage = () => {
     const { data } = await scopeQueryToCentre(
       supabase
         .from("courses")
-        .select("id, name, slug, educator_name, is_published, total_enrolled, price, created_at, sort_order, is_global, centre_id, centre:centres(city, area, is_hq)"),
+        .select("id, name, slug, educator_name, is_published, is_private, total_enrolled, price, created_at, sort_order, is_global, centre_id, centre:centres(city, area, is_hq)"),
       scopeCentreId,
       { globalFlagColumn: "is_global" },
     )
@@ -299,7 +337,7 @@ const AdminCoursesPage = () => {
     if (!publish) {
       const ok = await confirm({
         title: `Unpublish "${c.name}"?`,
-        description: "Students will no longer see this course in the catalog or be able to enroll. Existing enrolled students keep their access. You can republish at any time.",
+        description: "This hides the course from EVERYONE, including students already enrolled (they lose access to its videos until you republish). To hide it from the website but keep it for enrolled students, cancel and use the Enrolled-only lock button instead.",
         confirmLabel: "Unpublish course",
       });
       if (!ok) return;
@@ -308,6 +346,52 @@ const AdminCoursesPage = () => {
     if (error) return toast.error(error.message);
     toast.success(publish ? "Course approved & published" : "Course unpublished");
     load();
+  };
+
+  const setVisibility = async (ids: string[], makePrivate: boolean) => {
+    const { error } = await supabase.from("courses").update({ is_private: makePrivate }).in("id", ids);
+    if (error) return toast.error(error.message);
+    toast.success(
+      makePrivate
+        ? `${ids.length} course(s) are now visible to enrolled students only`
+        : `${ids.length} course(s) are public again`,
+    );
+    setSelectedIds(new Set());
+    load();
+  };
+
+  const toggleVisibility = async (c: AdminCourse, makePrivate: boolean) => {
+    const ok = await confirm({
+      title: makePrivate ? `Make "${c.name}" enrolled-only?` : `Make "${c.name}" public?`,
+      description: makePrivate
+        ? "It will disappear from the website, store and search. Only students already enrolled can see it and its videos. New students can only be added by an admin."
+        : "It will appear in the public catalog and anyone can view and buy it.",
+      confirmLabel: makePrivate ? "Make enrolled-only" : "Make public",
+    });
+    if (!ok) return;
+    setVisibility([c.id], makePrivate);
+  };
+
+  const toggleSelected = (id: string) =>
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+
+  const bulkVisibility = async (makePrivate: boolean) => {
+    // Only published courses can be enrolled-only (drafts are hidden from everyone anyway).
+    const ids = courses.filter((c) => selectedIds.has(c.id) && c.is_published).map((c) => c.id);
+    if (ids.length === 0) return toast.error("Select at least one published course");
+    const ok = await confirm({
+      title: makePrivate ? `Make ${ids.length} course(s) enrolled-only?` : `Make ${ids.length} course(s) public?`,
+      description: makePrivate
+        ? "They will disappear from the website and store. Only enrolled students keep access."
+        : "They will appear in the public catalog again.",
+      confirmLabel: makePrivate ? "Make enrolled-only" : "Make public",
+    });
+    if (!ok) return;
+    setVisibility(ids, makePrivate);
   };
 
   const deleteCourse = async (c: AdminCourse) => {
@@ -394,6 +478,19 @@ const AdminCoursesPage = () => {
         </button>
       </div>
 
+      {isSuperAdmin && selectedIds.size > 0 && (
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-violet-500/30 bg-violet-500/5 px-4 py-2.5 text-sm">
+          <span className="font-semibold text-foreground">{selectedIds.size} selected</span>
+          <button onClick={() => bulkVisibility(true)} className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-violet-700">
+            <Lock className="h-3.5 w-3.5" /> Make enrolled-only
+          </button>
+          <button onClick={() => bulkVisibility(false)} className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-bold text-foreground hover:bg-muted">
+            Make public
+          </button>
+          <button onClick={() => setSelectedIds(new Set())} className="text-xs text-muted-foreground hover:underline">Clear</button>
+        </div>
+      )}
+
       {reorderMode && (
         <p className="text-xs text-muted-foreground -mt-3">
           All {filtered.length} courses are shown on one page so you can drag any course to any position.
@@ -424,6 +521,23 @@ const AdminCoursesPage = () => {
                 <thead>
                   <tr className="border-b border-border bg-muted/50">
                     <th className="px-2 py-3 text-center text-xs font-semibold text-muted-foreground w-10"></th>
+                    {isSuperAdmin && (
+                      <th className="px-2 py-3 text-center w-8">
+                        <input
+                          type="checkbox"
+                          aria-label="Select all on this page"
+                          checked={rows.length > 0 && rows.every((c) => selectedIds.has(c.id))}
+                          onChange={(e) =>
+                            setSelectedIds((prev) => {
+                              const next = new Set(prev);
+                              rows.forEach((c) => (e.target.checked ? next.add(c.id) : next.delete(c.id)));
+                              return next;
+                            })
+                          }
+                          className="h-4 w-4"
+                        />
+                      </th>
+                    )}
                     <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Course</th>
                     <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Educator</th>
                     <th className="px-4 py-3 text-center text-xs font-semibold text-muted-foreground">Created By</th>
@@ -452,6 +566,9 @@ const AdminCoursesPage = () => {
                         deleteCourse={deleteCourse}
                         manageStudents={(course) => setStudentsDialog({ id: course.id, name: course.name })}
                         draggable={draggable}
+                        selected={selectedIds.has(c.id)}
+                        toggleSelected={toggleSelected}
+                        toggleVisibility={toggleVisibility}
                       />
                     ))}
                   </tbody>

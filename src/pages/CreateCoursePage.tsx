@@ -46,7 +46,7 @@ type DraftLecture = { id?: string; title: string; durationMin: number };
 type DraftChapter = { id?: string; title: string; lectures: DraftLecture[] };
 
 const CreateCoursePage = () => {
-  const { user, isCenterAdmin } = useAuth();
+  const { user, isCenterAdmin, isSuperAdmin } = useAuth();
   const { primaryCenterId } = useCenterAdmin();
   const navigate = useNavigate();
   const { courseId } = useParams<{ courseId?: string }>();
@@ -84,6 +84,8 @@ const CreateCoursePage = () => {
   // Franchise centres can only ever create centre-local, offline courses —
   // never global/online (that's HQ-only). Locked, not just defaulted.
   const [isGlobal, setIsGlobal] = useState<boolean>(!isCenterAdmin);
+  // Enrolled-students-only: super admin only (also enforced by a DB trigger).
+  const [isPrivate, setIsPrivate] = useState<boolean>(false);
   const MODE_OPTIONS_FOR_ROLE = isCenterAdmin ? MODE_OPTIONS.filter((m) => m !== "Online") : MODE_OPTIONS;
   // Franchise centres can also just run an existing HQ/global course at their
   // own price instead of authoring their own content from scratch.
@@ -131,6 +133,7 @@ const CreateCoursePage = () => {
       setReqItems(((c.requirements as string[] | null) ?? []) as string[]);
       setEndDate((c.end_date as string | null) ?? "");
       setIsGlobal((c.is_global as boolean | null) ?? true);
+      setIsPrivate(Boolean(c.is_private));
 
 
 
@@ -233,6 +236,8 @@ const CreateCoursePage = () => {
       included_services: includedServices,
       end_date: endDate || null,
       is_global: isGlobal,
+      // Only super admins send this field, so other roles never touch it.
+      ...(isSuperAdmin ? { is_private: isPrivate } : {}),
     };
 
     let workingCourseId = courseId;
@@ -429,6 +434,14 @@ const CreateCoursePage = () => {
             <label className="text-xs font-semibold text-foreground">Access end date (validity)</label>
             <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none" title="Students lose access to this course after this date. Leave blank for no expiry." />
           </div>
+          {isSuperAdmin && (
+            <div className="flex items-end">
+              <label className="flex items-center gap-2 text-sm font-medium" title="Hidden from the website, store and search. Only students enrolled by an admin can see this course and its videos.">
+                <input type="checkbox" checked={isPrivate} onChange={(e) => setIsPrivate(e.target.checked)} className="h-4 w-4" />
+                Enrolled students only (hide from website)
+              </label>
+            </div>
+          )}
           {!isCenterAdmin && (
             <div className="flex items-end">
               <label className="flex items-center gap-2 text-sm font-medium" title="Global courses are visible/purchasable to students at every centre. Uncheck to keep it HQ-local (Kota students only).">

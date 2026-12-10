@@ -101,7 +101,7 @@ async function main() {
 
     const [{ data: courses }, { data: centres }, { data: series }, { data: posts }, { data: leaders }] =
       await Promise.all([
-        supabase.from("courses").select("slug, updated_at").eq("is_published", true),
+        supabase.from("courses").select("slug, updated_at").eq("is_published", true).eq("is_private", false),
         supabase.from("centres").select("slug, updated_at").eq("is_suspended", false),
         supabase.from("test_series").select("slug, updated_at").eq("is_published", true),
         supabase.from("blog_posts").select("slug, updated_at").eq("status", "published"),

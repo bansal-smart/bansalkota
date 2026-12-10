@@ -1645,6 +1645,7 @@ export type Database = {
           included_services: string[] | null
           is_featured: boolean | null
           is_global: boolean
+          is_private: boolean
           is_published: boolean | null
           language: string | null
           level: string | null
@@ -1684,6 +1685,7 @@ export type Database = {
           included_services?: string[] | null
           is_featured?: boolean | null
           is_global?: boolean
+          is_private?: boolean
           is_published?: boolean | null
           language?: string | null
           level?: string | null
@@ -1723,6 +1725,7 @@ export type Database = {
           included_services?: string[] | null
           is_featured?: boolean | null
           is_global?: boolean
+          is_private?: boolean
           is_published?: boolean | null
           language?: string | null
           level?: string | null
@@ -6034,6 +6037,10 @@ export type Database = {
       get_test_rank: { Args: { _attempt_id: string }; Returns: Json }
       get_test_result_bundle: { Args: { _attempt_id: string }; Returns: Json }
       get_user_streak: { Args: { _user_id: string }; Returns: number }
+      admin_enroll_students: {
+        Args: { _course_id: string; _user_ids: string[] }
+        Returns: number
+      }
       has_course_access: {
         Args: { _course_id: string; _user_id: string }
         Returns: boolean

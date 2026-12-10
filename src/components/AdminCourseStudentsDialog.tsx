@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, Loader2, Search, X, ShieldOff, ShieldCheck } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Search, X, ShieldOff, ShieldCheck, UserPlus } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
@@ -36,6 +36,16 @@ const AdminCourseStudentsDialog = ({ open, onClose, courseId, courseName }: Prop
   const [pageSize, setPageSize] = useState(25);
   const [page, setPage] = useState(1);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  // "Add students" panel
+  const [addOpen, setAddOpen] = useState(false);
+  const [addSearch, setAddSearch] = useState("");
+  const [candidates, setCandidates] = useState<{ user_id: string; full_name: string | null; roll_number: string | null; phone: string | null }[]>([]);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [searching, setSearching] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [batches, setBatches] = useState<{ id: string; code: string; name: string }[]>([]);
+  const [batchId, setBatchId] = useState("");
 
   const load = async () => {
     if (!courseId) return;
@@ -95,6 +105,79 @@ const AdminCourseStudentsDialog = ({ open, onClose, courseId, courseName }: Prop
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, courseId]);
 
+  useEffect(() => {
+    if (!open || !addOpen || batches.length) return;
+    supabase
+      .from("course_batches")
+      .select("id, code, name")
+      .eq("is_active", true)
+      .order("code")
+      .then(({ data }) => setBatches(data ?? []));
+  }, [open, addOpen, batches.length]);
+
+  useEffect(() => {
+    if (!addOpen) return;
+    const q = addSearch.trim().replace(/[,%()]/g, " ");
+    if (q.length < 2) {
+      setCandidates([]);
+      return;
+    }
+    setSearching(true);
+    const t = setTimeout(async () => {
+      const { data } = await supabase
+        .from("profiles")
+        .select("user_id, full_name, roll_number, phone")
+        .or(`full_name.ilike.%${q}%,roll_number.ilike.%${q}%,phone.ilike.%${q}%`)
+        .limit(20);
+      const enrolled = new Set(rows.map((r) => r.user_id));
+      setCandidates((data ?? []).filter((p) => !enrolled.has(p.user_id)));
+      setSearching(false);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [addSearch, addOpen, rows]);
+
+  const enrollUsers = async (userIds: string[]) => {
+    if (!courseId || userIds.length === 0) return;
+    setAdding(true);
+    const { data, error } = await supabase.rpc("admin_enroll_students", { _course_id: courseId, _user_ids: userIds });
+    setAdding(false);
+    if (error) {
+      toast.error(error.message);
+      return;
+    }
+    toast.success(`${data ?? 0} student(s) added`);
+    setPicked(new Set());
+    setAddSearch("");
+    setCandidates([]);
+    load();
+  };
+
+  const enrollBatch = async () => {
+    if (!batchId) return;
+    setAdding(true);
+    const ids: string[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase
+        .from("student_batches")
+        .select("user_id")
+        .eq("batch_id", batchId)
+        .range(from, from + 999);
+      if (error) {
+        toast.error(error.message);
+        setAdding(false);
+        return;
+      }
+      ids.push(...(data ?? []).map((r) => r.user_id));
+      if ((data?.length ?? 0) < 1000) break;
+    }
+    setAdding(false);
+    if (ids.length === 0) {
+      toast.info("No students in that batch");
+      return;
+    }
+    await enrollUsers(ids);
+  };
+
   const toggleAccess = async (row: StudentRow) => {
     if (!canManage) return;
     setBusyId(row.enrollment_id);
@@ -148,6 +231,80 @@ const AdminCourseStudentsDialog = ({ open, onClose, courseId, courseName }: Prop
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {canManage && (
+          <div className="border-b border-border p-4">
+            <button
+              onClick={() => setAddOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-primary/10 px-3 py-1.5 text-xs font-semibold text-primary hover:bg-primary/20"
+            >
+              <UserPlus className="h-3.5 w-3.5" /> {addOpen ? "Hide add students" : "Add students"}
+            </button>
+            {addOpen && (
+              <div className="mt-3 space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={batchId}
+                    onChange={(e) => setBatchId(e.target.value)}
+                    className="rounded-lg border border-border bg-background px-2 py-1.5 text-xs"
+                  >
+                    <option value="">Add a whole batch…</option>
+                    {batches.map((b) => (
+                      <option key={b.id} value={b.id}>{b.code} — {b.name}</option>
+                    ))}
+                  </select>
+                  <button
+                    onClick={enrollBatch}
+                    disabled={!batchId || adding}
+                    className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+                  >
+                    Add all students of batch
+                  </button>
+                </div>
+                <input
+                  value={addSearch}
+                  onChange={(e) => setAddSearch(e.target.value)}
+                  placeholder="Or search students by name, roll number or phone (min 2 characters)…"
+                  className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm outline-none focus:border-primary"
+                />
+                {searching ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                ) : candidates.length > 0 ? (
+                  <div className="max-h-40 overflow-auto rounded-lg border border-border">
+                    {candidates.map((c) => (
+                      <label key={c.user_id} className="flex cursor-pointer items-center gap-2 border-b border-border px-3 py-1.5 text-xs last:border-0 hover:bg-muted/30">
+                        <input
+                          type="checkbox"
+                          checked={picked.has(c.user_id)}
+                          onChange={(e) =>
+                            setPicked((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(c.user_id); else next.delete(c.user_id);
+                              return next;
+                            })
+                          }
+                        />
+                        <span className="font-medium text-foreground">{c.full_name ?? "—"}</span>
+                        <span className="text-muted-foreground">{c.roll_number ?? ""} {c.phone ?? ""}</span>
+                      </label>
+                    ))}
+                  </div>
+                ) : addSearch.trim().length >= 2 ? (
+                  <p className="text-xs text-muted-foreground">No matching students outside this course.</p>
+                ) : null}
+                {picked.size > 0 && (
+                  <button
+                    onClick={() => enrollUsers(Array.from(picked))}
+                    disabled={adding}
+                    className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+                  >
+                    {adding ? "Adding…" : `Add ${picked.size} selected`}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="p-4 border-b border-border">
           <div className="relative">

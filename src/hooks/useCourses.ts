@@ -74,6 +74,7 @@ export const useCourses = (targetExam?: string, subject?: string, centreId?: str
         .from("courses")
         .select(COURSE_COLUMNS)
         .eq("is_published", true)
+        .eq("is_private", false) // enrolled-only courses never appear in the public catalog
         .order("sort_order", { ascending: true })
         .order("created_at", { ascending: false });
       if (targetExam && targetExam !== "All") q = q.eq("target_exam", targetExam);

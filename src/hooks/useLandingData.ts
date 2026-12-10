@@ -26,6 +26,7 @@ export function useUpcomingBatches(limit = 6) {
           "id,name,slug,target_exam,level,price,original_price,discount_percent,educator_name,thumbnail_url,badge,total_enrolled,is_featured,is_published,created_at",
         )
         .eq("is_published", true)
+        .eq("is_private", false)
         .order("is_featured", { ascending: false })
         .order("sort_order", { ascending: true })
         .order("created_at", { ascending: false })

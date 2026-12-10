@@ -32,7 +32,7 @@ export function useFeaturedProducts(items: FeaturedItem[]) {
           ? supabase.from("test_series").select("id,slug,title,subject,thumbnail_url,price,target_exam").in("id", grouped.test_series)
           : Promise.resolve({ data: [] as any[] }),
         grouped.course.length
-          ? supabase.from("courses").select("id,slug,name,subject,thumbnail_url,price,educator_name,badge").in("id", grouped.course)
+          ? supabase.from("courses").select("id,slug,name,subject,thumbnail_url,price,educator_name,badge").eq("is_private", false).in("id", grouped.course)
           : Promise.resolve({ data: [] as any[] }),
         grouped.book.length
           ? supabase.from("books").select("id,slug,title,subject,cover_url,price,author").in("id", grouped.book)
@@ -89,7 +89,7 @@ export function useProductOptions(kind: FeaturedKind, search: string) {
         return (data || []).map((r: any) => ({ id: r.id, label: r.title, subtitle: r.target_exam, image: r.thumbnail_url }));
       }
       if (kind === "course") {
-        let q = supabase.from("courses").select("id,name,educator_name,thumbnail_url").eq("is_published", true).limit(20);
+        let q = supabase.from("courses").select("id,name,educator_name,thumbnail_url").eq("is_published", true).eq("is_private", false).limit(20);
         if (search) q = q.ilike("name", `%${search}%`);
         const { data } = await q;
         return (data || []).map((r: any) => ({ id: r.id, label: r.name, subtitle: r.educator_name, image: r.thumbnail_url }));
