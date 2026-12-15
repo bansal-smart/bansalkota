@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { Search, Plus, Edit2, Trash2, GripVertical, BookMarked, Upload, FileText, ArrowUp, ArrowDown, ArrowUpDown, X, Download, Check, CheckSquare } from "lucide-react";
 import { useDraggable } from "@dnd-kit/core";
 import { useQuestionBank, type BankQuestion } from "@/hooks/useQuestionBank";
@@ -12,7 +12,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { useConfirm } from "@/components/ConfirmDialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { usePagination } from "@/hooks/usePagination";
+import { TABLE_PAGE_SIZE_ALL } from "@/lib/tablePageSize";
 
 import { SUBJECTS_WITH_ALL as SUBJECTS, QUESTION_BANK_CLASSES, QUESTION_BANK_CLASSES_WITH_ALL, QUESTION_BANK_JEE_NEET_CLASSES, QUESTION_BANK_FOUNDATION_CLASSES, STREAMS_WITH_ALL, TEST_TYPES, testTypeLabel } from "@/lib/constants";
 const DIFFICULTIES = ["All", "Easy", "Medium", "Hard"];
@@ -163,35 +163,32 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
   // Server-side filters (subject/difficulty/classLevel/stream/testType/search) — topic
   // filtered client-side since it's mostly free text with no fixed list.
   const filters = useMemo(
-    () => ({ subject, difficulty, classLevel, stream, testType, search, centreId }),
-    [subject, difficulty, classLevel, stream, testType, search, centreId],
+    () => ({ subject, difficulty, classLevel, stream, testType, topic, search, centreId }),
+    [subject, difficulty, classLevel, stream, testType, topic, search, centreId],
   );
-  const { questions, loading, reload } = useQuestionBank(filters);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSizeState] = useState(25);
+  const setPageSize = (n: number) => { setPageSizeState(n); setPage(1); };
+  // Filtering, sorting and paging all happen on the server, so the browser only
+  // ever holds one page of rows no matter how large the bank grows.
+  const { questions, total, topics, loading, reload } = useQuestionBank(filters, { page, pageSize, sortKey, sortDir });
+  // Rows are server-sorted; `processed` is simply the current page.
+  const processed = questions;
+  const pageItems = questions;
+  const totalPages = pageSize === TABLE_PAGE_SIZE_ALL ? 1 : Math.max(1, Math.ceil(total / pageSize));
+  // Picked rows by id, so "Add N to test" still works after paging away.
+  const pickedRef = useRef(new Map<string, BankQuestion>());
   const isOwn = (q: BankQuestion) => !centreId || q.centre_id === centreId;
 
-  // Topic options derived from current dataset
+  // Topic options come from the server (distinct topics across the whole bank).
   const topicOptions = useMemo(() => {
-    const s = new Set<string>();
-    questions.forEach((q) => { if (q.topic) s.add(q.topic); });
-    return ["All", ...Array.from(s).sort()];
-  }, [questions]);
+    const list = topic !== "All" && !topics.includes(topic) ? [...topics, topic] : topics;
+    return ["All", ...list];
+  }, [topics, topic]);
 
-  // Filter (topic) + sort
-  const processed = useMemo(() => {
-    let list = questions;
-    if (topic !== "All") list = list.filter((q) => (q.topic || "") === topic);
-    const dir = sortDir === "asc" ? 1 : -1;
-    return [...list].sort((a, b) => {
-      const av = (a[sortKey] || "").toString().toLowerCase();
-      const bv = (b[sortKey] || "").toString().toLowerCase();
-      if (av < bv) return -1 * dir;
-      if (av > bv) return 1 * dir;
-      return 0;
-    });
-  }, [questions, topic, sortKey, sortDir]);
-
-  const { paged: pageItems, page, setPage, totalPages, pageSize, setPageSize } = usePagination(processed, 25);
-  useEffect(() => { setPage(1); }, [subject, difficulty, classLevel, stream, testType, topic, search, sortKey, sortDir, setPage]);
+  useEffect(() => { setPage(1); }, [subject, difficulty, classLevel, stream, testType, topic, search, sortKey, sortDir]);
+  // If rows were deleted and the current page no longer exists, step back.
+  useEffect(() => { if (page > totalPages) setPage(totalPages); }, [page, totalPages]);
   const pageIds = useMemo(() => pageItems.map((q) => q.id), [pageItems]);
   const allOnPageSelected = pageIds.length > 0 && pageIds.every((id) => selected.has(id));
   const someOnPageSelected = pageIds.some((id) => selected.has(id));
@@ -203,18 +200,33 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
 
   const toggleRow = (id: string) => {
     const next = new Set(selected);
-    next.has(id) ? next.delete(id) : next.add(id);
+    if (next.has(id)) { next.delete(id); pickedRef.current.delete(id); }
+    else {
+      next.add(id);
+      const row = questions.find((q) => q.id === id);
+      if (row) pickedRef.current.set(id, row);
+    }
     setSelected(next);
   };
 
   const togglePage = () => {
     const next = new Set(selected);
-    if (allOnPageSelected) pageIds.forEach((id) => next.delete(id));
-    else pageIds.forEach((id) => next.add(id));
+    if (allOnPageSelected) pageItems.forEach((q) => { next.delete(q.id); pickedRef.current.delete(q.id); });
+    else pageItems.forEach((q) => { next.add(q.id); pickedRef.current.set(q.id, q); });
     setSelected(next);
   };
 
-  const clearSelection = () => setSelected(new Set());
+  const clearSelection = () => { pickedRef.current.clear(); setSelected(new Set()); };
+
+  // Bulk actions send ids in the URL, so keep each request small.
+  const ID_CHUNK = 100;
+  const inChunks = async (ids: string[], run: (chunk: string[]) => PromiseLike<{ error: { message: string } | null }>) => {
+    for (let i = 0; i < ids.length; i += ID_CHUNK) {
+      const { error } = await run(ids.slice(i, i + ID_CHUNK));
+      if (error) return error;
+    }
+    return null;
+  };
 
   const handleDelete = async (q: BankQuestion) => {
     const ok = await confirm({
@@ -238,7 +250,7 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
       confirmLabel: "Delete",
     });
     if (!ok) return;
-    const { error } = await supabase.from("question_bank").delete().in("id", ids);
+    const error = await inChunks(ids, (c) => supabase.from("question_bank").delete().in("id", c));
     if (error) return toast.error(error.message);
     toast.success(`Deleted ${ids.length} question${ids.length > 1 ? "s" : ""}`);
     clearSelection();
@@ -266,7 +278,7 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
       return;
     }
     setBulkSaving(true);
-    const { error } = await supabase.from("question_bank").update(patch).in("id", ids);
+    const error = await inChunks(ids, (c) => supabase.from("question_bank").update(patch).in("id", c));
     setBulkSaving(false);
     if (error) return toast.error(error.message);
     toast.success(`Updated ${ids.length} question${ids.length > 1 ? "s" : ""}`);
@@ -373,11 +385,7 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
           <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5">
             <button
               onClick={() => {
-                const next = new Set(selected);
-                const allPicked = pageIds.every((id) => selected.has(id));
-                if (allPicked) pageIds.forEach((id) => next.delete(id));
-                else pageIds.forEach((id) => next.add(id));
-                setSelected(next);
+                togglePage();
               }}
               className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-semibold hover:bg-muted"
               title="Toggle selection of every question visible on this page"
@@ -391,7 +399,7 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
                 <div className="flex-1" />
                 <button
                   onClick={() => {
-                    const picks = processed.filter((q) => selected.has(q.id));
+                    const picks = Array.from(pickedRef.current.values());
                     onAddMany(picks);
                     clearSelection();
                   }}
@@ -413,7 +421,7 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
       <div className="flex-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {loading ? (
           <p className="text-center text-xs text-muted-foreground py-6">Loading…</p>
-        ) : processed.length === 0 ? (
+        ) : processed.length === 0 && total === 0 ? (
           <p className="text-center text-xs text-muted-foreground py-6">No questions found.</p>
         ) : tableView ? (
           <div>
@@ -501,12 +509,12 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
                 </tbody>
               </table>
             </div>
-            <TablePagination page={page} totalPages={totalPages} total={processed.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+            <TablePagination page={page} totalPages={totalPages} total={total} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
           </div>
         ) : (
           <div className="p-3 space-y-2">
             <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-              {processed.length} questions
+              {total} questions
               {draggable && !onAdd ? " · drag to add" : ""}
               {onAdd ? " · click + Add or drag" : ""}
             </p>
@@ -540,7 +548,7 @@ const QuestionBankPanel = ({ draggable = false, manage = false, compact = false,
                 );
               })}
             </div>
-
+            <TablePagination page={page} totalPages={totalPages} total={total} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} className="mt-3 rounded-lg border" />
           </div>
         )}
       </div>
