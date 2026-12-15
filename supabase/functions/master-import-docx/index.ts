@@ -16,6 +16,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import JSZip from "npm:jszip@3.10.1";
 // mammoth is a CommonJS module; npm: specifier handles interop.
 import mammoth from "npm:mammoth@1.8.0";
+import { rewriteOmmlInXml } from "../_shared/omml.ts";
 
 const admin = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -35,68 +36,8 @@ async function uploadToQuestionImages(path: string, bytes: Uint8Array, contentTy
 }
 
 // ---------------------------------------------------------------------------
-// OMML → LaTeX (port of the existing client preprocessor)
+// OMML → LaTeX lives in ../_shared/omml.ts (same file the client uses).
 // ---------------------------------------------------------------------------
-const decodeXmlEntities = (s: string) =>
-  s
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(parseInt(d, 10)))
-    .replace(/&amp;/g, "&");
-
-const escapeXmlText = (s: string) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-const ommlInnerToLatex = (innerXml: string): string => {
-  const parts: string[] = [];
-  const re = /<m:t\b[^>]*>([\s\S]*?)<\/m:t>/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(innerXml)) !== null) {
-    parts.push(decodeXmlEntities(m[1]));
-  }
-  return parts.join("").trim();
-};
-
-const rewriteOmmlInXml = (xml: string, warnings: string[]): string => {
-  let displayCount = 0;
-  let inlineCount = 0;
-  let failed = 0;
-  xml = xml.replace(
-    /<m:oMathPara\b[^>]*>([\s\S]*?)<\/m:oMathPara>/g,
-    (_full, inner) => {
-      const latex = ommlInnerToLatex(inner);
-      if (!latex) {
-        failed += 1;
-        return "";
-      }
-      displayCount += 1;
-      return `<w:r><w:t xml:space="preserve"> $$${escapeXmlText(latex)}$$ </w:t></w:r>`;
-    },
-  );
-  xml = xml.replace(
-    /<m:oMath\b[^>]*>([\s\S]*?)<\/m:oMath>/g,
-    (_full, inner) => {
-      const latex = ommlInnerToLatex(inner);
-      if (!latex) {
-        failed += 1;
-        return "";
-      }
-      inlineCount += 1;
-      return `<w:r><w:t xml:space="preserve"> $${escapeXmlText(latex)}$ </w:t></w:r>`;
-    },
-  );
-  if (failed > 0) {
-    warnings.push(`equation_parse_warning: ${failed} OMML block(s) could not be converted to LaTeX.`);
-  }
-  if (displayCount + inlineCount > 0) {
-    warnings.push(`OMML→LaTeX: converted ${inlineCount} inline + ${displayCount} display equation(s).`);
-  }
-  return xml;
-};
-
 const preprocessDocxBuffer = async (buffer: ArrayBuffer, warnings: string[]): Promise<ArrayBuffer> => {
   try {
     const zip = await JSZip.loadAsync(buffer);
@@ -186,6 +127,8 @@ Deno.serve(async (req) => {
           "p[style-name='Q-Answer'] => p.q-answer",
           "p[style-name='Q-Solution'] => p.q-solution",
           "p[style-name='Q-Topic']  => p.q-topic",
+          "u => u",
+          "strike => s",
         ],
         convertImage: mammoth.images.imgElement(async (image: any) => {
           try {

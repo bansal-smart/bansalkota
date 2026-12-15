@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Upload,
   X,
@@ -8,25 +8,42 @@ import {
   Loader2,
   FileWarning,
   Search,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
 import {
   parseDocxQuestionsRemote,
+  parseDocxQuestions,
   type ParsedDocxQuestion,
-  type DocxImage,
+  type ParseResult,
 } from "@/lib/docxImport/parseDocx";
 import {
   uploadParsedImages,
   replaceMarkersWithUrls,
   firstImageForSlot,
 } from "@/lib/docxImport/uploadImages";
-import { SUBJECTS, QUESTION_BANK_CLASSES, STREAMS, TEST_TYPES } from "@/lib/constants";
+import { validateQuestion, summarize, type QuestionIssue } from "@/lib/docxImport/validate";
 import { streamFromExamPattern } from "@/lib/examPattern";
-import MathRenderer from "@/components/MathRenderer";
 import { syncTestStats } from "@/lib/tests/syncTestStats";
 import MasterImportInstructions from "@/components/MasterImportInstructions";
+import ImportSetupForm from "@/components/import/ImportSetupForm";
+import ImportQuestionCard, { type ImportItem } from "@/components/import/ImportQuestionCard";
+import QuestionEditDialog from "@/components/import/QuestionEditDialog";
+import { convertType } from "@/components/import/questionOps";
+import { revokeImageUrls } from "@/components/import/previewUtils";
+import {
+  emptySetup,
+  loadSavedSetup,
+  saveSetup,
+  missingRequired,
+  parseMarks,
+  parseTags,
+  resolveImportOptionStyle,
+  type ImportSetup,
+} from "@/components/import/importSetup";
 
 type Props = {
   open: boolean;
@@ -34,9 +51,9 @@ type Props = {
   onImported: (targetTestId?: string | null) => void;
   /** When provided, the test picker is hidden and questions are appended to this test. */
   testId?: string;
-  /** Force a subject for all rows when importing from the bank entry-point. */
+  /** Pre-selects the Subject. */
   defaultSubject?: string;
-  /** Parent test option-label setting. Auto means exam pattern / detected style decides. */
+  /** Parent test option-label setting. Auto means stream / exam pattern / detected style decides. */
   optionLabelStyle?: "auto" | "numeric" | "alpha";
   /** Also used to default the bank rows' Stream (jee-main/jee-advanced → "JEE", etc). */
   examPattern?: string;
@@ -49,11 +66,13 @@ type Props = {
 };
 
 type Step = "upload" | "preview" | "uploading" | "saving" | "done";
+type Filter = "all" | "attention" | "unreviewed";
 
 type TestRow = { id: string; title: string; slug: string };
 
-const slotForOption = (i: number): DocxImage["slot"] =>
-  (["optionA", "optionB", "optionC", "optionD"] as const)[i] ?? "stem";
+const PAGE_SIZE = 10;
+let uidSeq = 0;
+const newUid = () => `imp-${Date.now().toString(36)}-${uidSeq++}`;
 
 const DocxBulkImportDialog = ({
   open,
@@ -69,49 +88,67 @@ const DocxBulkImportDialog = ({
 }: Props) => {
   const { user } = useAuth();
   const fileRef = useRef<HTMLInputElement>(null);
+
+  const initialSetup = useCallback(
+    (): ImportSetup => {
+      const saved = loadSavedSetup();
+      return emptySetup({
+        ...saved,
+        subject: defaultSubject ?? "",
+        classLevel: defaultClassLevel || saved.classLevel || "",
+        stream: streamFromExamPattern(examPattern) ?? saved.stream ?? "",
+        testType: defaultTestType || saved.testType || "",
+      });
+    },
+    [defaultSubject, defaultClassLevel, examPattern, defaultTestType],
+  );
+
   const [step, setStep] = useState<Step>("upload");
   const [fileName, setFileName] = useState("");
   const [parsing, setParsing] = useState(false);
-  const [questions, setQuestions] = useState<ParsedDocxQuestion[]>([]);
+  const [questions, setQuestions] = useState<ImportItem[]>([]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [imgProgress, setImgProgress] = useState({ done: 0, total: 0 });
-  const [subject, setSubject] = useState<string>(defaultSubject ?? "Physics");
-  const [topic, setTopic] = useState("");
-  // Applied to every question_bank row created by this import — a single
-  // uploaded paper is almost always one class/stream/test type throughout.
-  // Class, Stream and Test Type default from the parent test's batch codes /
-  // exam pattern / test type (already chosen once when creating the test).
-  const [classLevel, setClassLevel] = useState(() => defaultClassLevel ?? "");
-  const [stream, setStream] = useState(() => streamFromExamPattern(examPattern) ?? "");
-  const [testType, setTestType] = useState(() => defaultTestType ?? "");
-
-  useEffect(() => {
-    if (open) {
-      if (defaultClassLevel !== undefined) setClassLevel(defaultClassLevel);
-      if (defaultTestType !== undefined) setTestType(defaultTestType);
-      if (examPattern) setStream(streamFromExamPattern(examPattern) ?? "");
-    }
-  }, [open, defaultClassLevel, defaultTestType, examPattern]);
+  const [setup, setSetup] = useState<ImportSetup>(initialSetup);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [imported, setImported] = useState({ ok: 0, failed: 0 });
   const [showInstructions, setShowInstructions] = useState(false);
   const [detectedOptionStyle, setDetectedOptionStyle] = useState<"numeric" | "alpha" | null>(null);
-  const isNeetPattern = (examPattern ?? "").toLowerCase().includes("neet");
+  const [topicSug, setTopicSug] = useState<string[]>([]);
+  const [subtopicSug, setSubtopicSug] = useState<string[]>([]);
+  const [reviewed, setReviewed] = useState<Set<string>>(new Set());
+  const [filter, setFilter] = useState<Filter>("all");
+  const [page, setPage] = useState(0);
+  const [editingUid, setEditingUid] = useState<string | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
   // JEE Main uses a uniform 4/-1 scheme for every question type — otherwise
   // numerical/integer questions default to no negative marking below.
   const isJeeMainPattern = /jee.*main/i.test(examPattern ?? "");
-  const effectiveOptionStyle: "numeric" | "alpha" =
-    optionLabelStyle === "numeric" || optionLabelStyle === "alpha"
-      ? optionLabelStyle
-      : isNeetPattern
-        ? "numeric"
-        : detectedOptionStyle ?? "alpha";
+  const optionStyle = resolveImportOptionStyle({
+    choice: setup.optionStyle,
+    testStyle: optionLabelStyle,
+    stream: setup.stream,
+    examPattern,
+    detected: detectedOptionStyle,
+  });
 
   // Test picker (only when launched without a fixed testId)
   const [alsoPushToTest, setAlsoPushToTest] = useState(false);
   const [selectedTestId, setSelectedTestId] = useState<string | null>(testId ?? null);
   const [tests, setTests] = useState<TestRow[]>([]);
   const [testSearch, setTestSearch] = useState("");
+
+  // Re-seed the setup from the parent's defaults each time the dialog opens.
+  // (only on open — a parent re-render must not wipe filters the admin is mid-way through choosing)
+  const seeded = useRef(false);
+  useEffect(() => {
+    if (open && !seeded.current) {
+      seeded.current = true;
+      setSetup(initialSetup());
+    }
+    if (!open) seeded.current = false;
+  }, [open, initialSetup]);
 
   useEffect(() => {
     if (!open) return;
@@ -127,6 +164,97 @@ const DocxBulkImportDialog = ({
       .then(({ data }) => setTests((data ?? []) as TestRow[]));
   }, [open, testId]);
 
+  // Suggestions: topics already used in the bank for this subject (typo guard).
+  useEffect(() => {
+    if (!open || !setup.subject) {
+      setTopicSug([]);
+      return;
+    }
+    let cancelled = false;
+    supabase
+      .from("question_bank")
+      .select("topic")
+      .eq("subject", setup.subject)
+      .not("topic", "is", null)
+      .limit(1000)
+      .then(({ data }) => {
+        if (cancelled) return;
+        const set = new Set<string>();
+        for (const r of (data ?? []) as { topic: string | null }[]) if (r.topic) set.add(r.topic);
+        setTopicSug([...set].sort((a, b) => a.localeCompare(b)));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, setup.subject]);
+
+  useEffect(() => {
+    if (!open || !setup.subject || !setup.topic.trim()) {
+      setSubtopicSug([]);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      supabase
+        .from("question_bank")
+        .select("subtopic")
+        .eq("subject", setup.subject)
+        .eq("topic", setup.topic.trim())
+        .not("subtopic", "is", null)
+        .limit(500)
+        .then(({ data, error }) => {
+          if (cancelled || error) return; // column not migrated yet → no suggestions
+          const set = new Set<string>();
+          for (const r of (data ?? []) as { subtopic: string | null }[]) if (r.subtopic) set.add(r.subtopic);
+          setSubtopicSug([...set].sort((a, b) => a.localeCompare(b)));
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [open, setup.subject, setup.topic]);
+
+  // Validation, cached per question object so an edit only re-checks that question.
+  const issueCache = useRef(new WeakMap<ParsedDocxQuestion, QuestionIssue[]>());
+  const issuesFor = useCallback((q: ImportItem): QuestionIssue[] => {
+    let v = issueCache.current.get(q);
+    if (!v) {
+      v = validateQuestion(q);
+      issueCache.current.set(q, v);
+    }
+    return v;
+  }, []);
+
+  const stats = useMemo(() => {
+    let blocking = 0;
+    let errors = 0;
+    let warn = 0;
+    let attention = 0;
+    for (const q of questions) {
+      const s = summarize(issuesFor(q));
+      blocking += s.blocking;
+      errors += s.errors;
+      warn += s.warnings;
+      if (s.errors + s.warnings > 0) attention += 1;
+    }
+    return { blocking, errors, warn, attention, reviewed: questions.filter((q) => reviewed.has(q.uid)).length };
+  }, [questions, issuesFor, reviewed]);
+
+  const visible = useMemo(() => {
+    if (filter === "attention") return questions.filter((q) => issuesFor(q).length > 0);
+    if (filter === "unreviewed") return questions.filter((q) => !reviewed.has(q.uid));
+    return questions;
+  }, [questions, filter, reviewed, issuesFor]);
+
+  const pageCount = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
+  const safePage = Math.min(page, pageCount - 1);
+  const pageItems = visible.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
+
+  useEffect(() => {
+    if (page !== safePage) setPage(safePage);
+  }, [page, safePage]);
+
   if (!open) return null;
 
   const reset = () => {
@@ -139,9 +267,13 @@ const DocxBulkImportDialog = ({
     setImported({ ok: 0, failed: 0 });
     setAlsoPushToTest(false);
     setDetectedOptionStyle(null);
-    setClassLevel("");
-    setStream(streamFromExamPattern(examPattern) ?? "");
-    setTestType(defaultTestType ?? "");
+    setReviewed(new Set());
+    setFilter("all");
+    setPage(0);
+    setEditingUid(null);
+    setConfirmOpen(false);
+    revokeImageUrls();
+    // keep the filters the admin just chose: re-uploading a fixed file is the common case
     if (!testId) setSelectedTestId(null);
     setTestSearch("");
     if (fileRef.current) fileRef.current.value = "";
@@ -150,10 +282,17 @@ const DocxBulkImportDialog = ({
   const handleClose = () => {
     if (step === "uploading" || step === "saving") return;
     reset();
+    setSetup(initialSetup());
     onClose();
   };
 
+  const missing = missingRequired(setup);
+
   const handleFile = async (file: File) => {
+    if (missing.length > 0) {
+      toast.error(`Choose ${missing.join(", ")} first.`);
+      return;
+    }
     if (!/\.docx$/i.test(file.name)) {
       toast.error("Please upload a .docx file (the older .doc format is not supported).");
       return;
@@ -166,7 +305,20 @@ const DocxBulkImportDialog = ({
     setFileName(file.name);
     setErrorMsg(null);
     try {
-      const result = await parseDocxQuestionsRemote(file, supabase);
+      let result: ParseResult;
+      try {
+        result = await parseDocxQuestionsRemote(file, supabase);
+      } catch (remoteErr) {
+        // Server parser unreachable / not deployed: parse in the browser instead.
+        try {
+          result = await parseDocxQuestions(file);
+          result.warnings.unshift(
+            "The server parser was unavailable, so this file was read in your browser. Images are uploaded when you import.",
+          );
+        } catch {
+          throw remoteErr;
+        }
+      }
       if (result.questions.length === 0) {
         setErrorMsg(
           "No questions detected. Use the Bansal template: numbered questions, (1)–(4) options, and an 'Answer: ...' line under each.",
@@ -174,91 +326,76 @@ const DocxBulkImportDialog = ({
         setStep("upload");
         return;
       }
-      setQuestions(result.questions);
+      setQuestions(result.questions.map((q) => ({ ...q, uid: newUid() })));
       setWarnings(result.warnings);
       setDetectedOptionStyle(result.detectedOptionStyle);
+      setReviewed(new Set());
+      setFilter("all");
+      setPage(0);
       setStep("preview");
-    } catch (e: any) {
-      setErrorMsg(e?.message ?? "Failed to read the document.");
+    } catch (e: unknown) {
+      setErrorMsg((e as Error)?.message ?? "Failed to read the document.");
       setStep("upload");
     } finally {
       setParsing(false);
+      if (fileRef.current) fileRef.current.value = "";
     }
   };
 
-  const validate = (): string | null => {
-    for (const q of questions) {
-      if (!q.stemHtml && !q.stemText) return `Q${q.number} has no question text`;
-      if (q.type === "mcq-single" || q.type === "mcq-multi") {
-        if (q.options.length < 2) return `Q${q.number} needs at least 2 options`;
-        if (q.correctAnswer == null) return `Q${q.number} has no correct answer`;
-      } else if (q.type === "match-following") {
-        if (!q.matchLeft || q.matchLeft.length === 0)
-          return `Q${q.number} match-following needs Column A items`;
-        if (!q.options.length) return `Q${q.number} match-following needs Column B items`;
-        if (!q.correctMap || Object.keys(q.correctMap).length === 0)
-          return `Q${q.number} missing answer mapping (e.g. "Answer: A-Q, B-S, ...")`;
-      } else if (q.correctAnswer == null) {
-        return `Q${q.number} has no numerical answer`;
-      }
-    }
-    return null;
+  const updateQ = (uid: string, patch: Partial<ImportItem>) =>
+    setQuestions((prev) => prev.map((q) => (q.uid === uid ? { ...q, ...patch } : q)));
+  const removeQ = (uid: string) => {
+    setQuestions((prev) => prev.filter((q) => q.uid !== uid));
+    setReviewed((prev) => {
+      const n = new Set(prev);
+      n.delete(uid);
+      return n;
+    });
+  };
+  const toggleReviewed = (uid: string) =>
+    setReviewed((prev) => {
+      const n = new Set(prev);
+      if (n.has(uid)) n.delete(uid);
+      else n.add(uid);
+      return n;
+    });
+  const changeType = (uid: string, type: ParsedDocxQuestion["type"]) => {
+    const q = questions.find((x) => x.uid === uid);
+    if (q) updateQ(uid, convertType(q, type));
   };
 
-  const updateQ = (idx: number, patch: Partial<ParsedDocxQuestion>) => {
-    setQuestions((prev) => prev.map((q, i) => (i === idx ? { ...q, ...patch } : q)));
-  };
+  const editingItem = editingUid ? questions.find((q) => q.uid === editingUid) ?? null : null;
 
-  const removeQ = (idx: number) => {
-    setQuestions((prev) => prev.filter((_, i) => i !== idx));
-  };
-
-  const buildBaseRow = (q: ParsedDocxQuestion, batchId: string) => {
+  // -------------------------------------------------------------------------
+  // Saving
+  // -------------------------------------------------------------------------
+  const buildBaseRow = (q: ImportItem, batchId: string) => {
     const stemHtml = replaceMarkersWithUrls(q.stemHtml, q.images);
     const stemImg = firstImageForSlot(q.images, "stem");
     const stemHasInlineImg = /<img\b/i.test(stemHtml);
+    const isNumeric = q.type === "numerical" || q.type === "integer";
     const optionImages: string[] =
       q.type === "match-following"
-        ? // Column B image slots: matchP/Q/R/S
-          (["matchP", "matchQ", "matchR", "matchS"] as const).map(
-            (s) => firstImageForSlot(q.images, s) ?? "",
-          )
-        : (["optionA", "optionB", "optionC", "optionD"] as const).map(
-            (s) => firstImageForSlot(q.images, s) ?? "",
-          );
+        ? (["matchP", "matchQ", "matchR", "matchS"] as const).map((s) => firstImageForSlot(q.images, s) ?? "")
+        : (["optionA", "optionB", "optionC", "optionD"] as const).map((s) => firstImageForSlot(q.images, s) ?? "");
 
-    const options = q.options.map((opt, id) => ({
-      id,
-      text: replaceMarkersWithUrls(opt.text, q.images),
-    }));
+    const options = isNumeric
+      ? []
+      : q.options.map((opt, id) => ({ id, text: replaceMarkersWithUrls(opt.text, q.images) }));
 
     let matchLeft = q.matchLeft ?? null;
-    if (matchLeft) {
-      matchLeft = matchLeft.map((m) => ({
-        ...m,
-        text: replaceMarkersWithUrls(m.text, q.images),
-      }));
-    }
+    if (matchLeft) matchLeft = matchLeft.map((m) => ({ ...m, text: replaceMarkersWithUrls(m.text, q.images) }));
 
-    const solutionHtml = q.solutionHtml
-      ? replaceMarkersWithUrls(q.solutionHtml, q.images)
-      : null;
+    const solutionHtml = q.solutionHtml ? replaceMarkersWithUrls(q.solutionHtml, q.images) : null;
 
-    let correctAnswer: any = q.correctAnswer;
-    if (q.type === "match-following") {
-      correctAnswer = q.correctMap ?? {};
-    }
-
-    const numericAns = q.correctAnswer as
-      | { value: number }
-      | { min: number; max: number }
-      | null;
-    const isRange = !!numericAns && "min" in (numericAns as object);
-    const isValue = !!numericAns && "value" in (numericAns as object);
+    const correctAnswer = q.type === "match-following" ? (q.correctMap ?? {}) : q.correctAnswer;
+    const numericAns = q.correctAnswer as { value: number } | { min: number; max: number } | null;
+    const isRange = !!numericAns && typeof numericAns === "object" && "min" in numericAns;
+    const isValue = !!numericAns && typeof numericAns === "object" && "value" in numericAns;
 
     return {
-      subject: q.subject || subject,
-      topic: q.topic || topic || null,
+      subject: q.subject || setup.subject,
+      topic: q.topic || setup.topic.trim() || null,
       question_text: stemHtml || q.stemText,
       question_image_url: stemHasInlineImg ? null : stemImg,
       question_type: q.type,
@@ -266,33 +403,39 @@ const DocxBulkImportDialog = ({
       option_images: optionImages,
       match_left: matchLeft,
       correct_answer: correctAnswer,
-      numerical_answer:
-        (q.type === "numerical" || q.type === "integer") && isValue
-          ? (numericAns as { value: number }).value
-          : null,
-      answer_range_min:
-        (q.type === "numerical" || q.type === "integer") && isRange
-          ? (numericAns as { min: number; max: number }).min
-          : null,
-      answer_range_max:
-        (q.type === "numerical" || q.type === "integer") && isRange
-          ? (numericAns as { min: number; max: number }).max
-          : null,
-      explanation: q.solutionText ?? solutionHtml ?? null,
+      numerical_answer: isNumeric && isValue ? (numericAns as { value: number }).value : null,
+      answer_range_min: isNumeric && isRange ? (numericAns as { min: number; max: number }).min : null,
+      answer_range_max: isNumeric && isRange ? (numericAns as { min: number; max: number }).max : null,
+      // Keep the formatting (bold / italic / sub / sup / equations) — not the plain-text copy.
+      explanation: solutionHtml ?? q.solutionText ?? null,
       import_batch_id: batchId,
       source_filename: fileName,
     };
   };
 
+  const marksFor = (q: ParsedDocxQuestion) => {
+    const wrongAuto = isJeeMainPattern
+      ? -1
+      : q.type === "mcq-single" || q.type === "mcq-multi" || q.type === "match-following"
+        ? -1
+        : 0;
+    return {
+      marks_correct: parseMarks(setup.marksCorrect, false) ?? 4,
+      marks_wrong: parseMarks(setup.marksWrong, true) ?? wrongAuto,
+    };
+  };
 
-  const handleConfirm = async () => {
+  const runImport = async () => {
     if (!user) {
       toast.error("Sign in required");
       return;
     }
-    const v = validate();
-    if (v) {
-      toast.error(v);
+    if (stats.blocking > 0) {
+      toast.error("Fix the questions marked with errors first.");
+      return;
+    }
+    if (missing.length > 0) {
+      toast.error(`Choose ${missing.join(", ")} in the import settings.`);
       return;
     }
     const wantPushToTest = !!testId || (alsoPushToTest && !!selectedTestId);
@@ -300,6 +443,7 @@ const DocxBulkImportDialog = ({
       toast.error("Pick a test to push into, or uncheck the test option.");
       return;
     }
+    setConfirmOpen(false);
 
     // 1. Create batch row (the bank import is the canonical batch; if we also
     // push to a test we tag the batch as target_type='test'+target_id for the
@@ -328,62 +472,57 @@ const DocxBulkImportDialog = ({
     const batchId = batch.id as string;
 
     // 2. Upload all images
-    setImgProgress({
-      done: 0,
-      total: questions.reduce((s, q) => s + q.images.length, 0),
-    });
-    const { failed } = await uploadParsedImages(batchId, questions, (done, total) =>
-      setImgProgress({ done, total }),
-    );
+    setImgProgress({ done: 0, total: questions.reduce((s, q) => s + q.images.length, 0) });
+    const { failed } = await uploadParsedImages(batchId, questions, (done, total) => setImgProgress({ done, total }));
     if (failed > 0) {
-      toast.warning(
-        `${failed} image${failed === 1 ? "" : "s"} failed to upload — questions will be saved without them.`,
-      );
+      toast.warning(`${failed} image${failed === 1 ? "" : "s"} failed to upload — questions will be saved without them.`);
     }
 
     // 3. Insert
     setStep("saving");
     let okCount = 0;
     let failCount = 0;
+    const tags = parseTags(setup.tags);
+    const optionStyleToSave = optionStyle;
 
     // 3a. Always write to question_bank
-    const bankRows = questions.map((q) => {
-      const base = buildBaseRow(q, batchId);
-      return {
-        created_by: user.id,
-        centre_id: centreId ?? null,
-        difficulty: "medium",
-        class_level: classLevel || null,
-        stream: stream || null,
-        test_type: testType || null,
-        is_public: true,
-        marks_correct: 4,
-        marks_wrong: isJeeMainPattern
-          ? -1
-          : q.type === "mcq-single" || q.type === "mcq-multi"
-            ? -1
-            : q.type === "match-following"
-              ? -1
-              : 0,
-        tags: [],
-        partial_marking: q.type === "mcq-multi",
-        ...base,
-      };
-    });
+    const makeBankRows = (withSubtopic: boolean) =>
+      questions.map((q) => {
+        const base = buildBaseRow(q, batchId);
+        const subtopic = (q.subtopic || setup.subtopic).trim();
+        return {
+          created_by: user.id,
+          centre_id: centreId ?? null,
+          difficulty: q.difficulty ?? setup.difficulty,
+          class_level: setup.classLevel || null,
+          stream: setup.stream || null,
+          test_type: setup.testType || null,
+          is_public: true,
+          ...marksFor(q),
+          tags,
+          partial_marking: q.type === "mcq-multi",
+          // only sent when there is something to save, so imports keep working
+          // on a database that has not had the subtopic migration applied yet
+          ...(withSubtopic && subtopic ? { subtopic } : {}),
+          ...base,
+        };
+      });
 
-    const { error: bankErr } = await supabase
-      .from("question_bank")
-      .insert(bankRows as any);
+    let { error: bankErr } = await supabase.from("question_bank").insert(makeBankRows(true) as never);
+    if (bankErr && /subtopic/i.test(bankErr.message)) {
+      toast.warning("Subtopic could not be saved yet (database update pending). Importing without it.");
+      ({ error: bankErr } = await supabase.from("question_bank").insert(makeBankRows(false) as never));
+    }
     if (bankErr) {
       // Don't abort — pushing into the selected test is the primary goal when one is set.
       if (!wantPushToTest) {
-        failCount = bankRows.length;
+        failCount = questions.length;
         toast.error(`Failed to save to question bank: ${bankErr.message}`);
       } else {
         toast.warning(`Question bank save failed (${bankErr.message}). Continuing to push into the test.`);
       }
     } else {
-      okCount = bankRows.length;
+      okCount = questions.length;
     }
 
     // 3b. Optionally also insert into a test (independent of bank result)
@@ -398,33 +537,20 @@ const DocxBulkImportDialog = ({
         const startPos = (existing?.[0]?.position ?? -1) + 1;
         const testRows = questions.map((q, i) => {
           const base = buildBaseRow(q, batchId);
-          const numericAns = q.correctAnswer as
-            | { value: number }
-            | { min: number; max: number }
-            | null;
-          const isRange = !!numericAns && "min" in (numericAns as object);
+          const numericAns = q.correctAnswer as { value: number } | { min: number; max: number } | null;
+          const isRange = !!numericAns && typeof numericAns === "object" && "min" in numericAns;
           return {
             test_id: selectedTestId,
             position: startPos + i,
-            marks_correct: 4,
-            marks_wrong: isJeeMainPattern
-              ? -1
-              : q.type === "mcq-single" || q.type === "mcq-multi" || q.type === "match-following"
-                ? -1
-                : 0,
+            ...marksFor(q),
             marks_unanswered: 0,
             partial_marking: q.type === "mcq-multi",
-            answer_format:
-              (q.type === "numerical" || q.type === "integer") && isRange
-                ? "range"
-                : null,
+            answer_format: (q.type === "numerical" || q.type === "integer") && isRange ? "range" : null,
             ...base,
           };
         });
 
-        const { error: testErr } = await supabase
-          .from("test_questions")
-          .insert(testRows as any);
+        const { error: testErr } = await supabase.from("test_questions").insert(testRows as never);
         if (testErr) throw testErr;
 
         // Verify the rows actually landed (RLS may silently filter)
@@ -439,19 +565,19 @@ const DocxBulkImportDialog = ({
 
         okCount = Math.max(okCount, testRows.length);
         toast.success(`Pushed ${testRows.length} question${testRows.length === 1 ? "" : "s"} into the test.`);
-        // Persist the resolved option label style so NEET + Auto renders 1/2/3/4.
+        // Persist the resolved option label style so NEET renders 1/2/3/4 and JEE A/B/C/D.
         await supabase
           .from("tests")
-          .update({ option_label_style: effectiveOptionStyle } as any)
+          .update({ option_label_style: optionStyleToSave } as never)
           .eq("id", selectedTestId);
         await syncTestStats(selectedTestId);
-      } catch (err: any) {
+      } catch (err: unknown) {
         failCount = questions.length;
         await supabase
           .from("question_import_batches")
-          .update({ error_log: { errors: [err?.message ?? String(err)] } })
+          .update({ error_log: { errors: [(err as Error)?.message ?? String(err)] } })
           .eq("id", batchId);
-        toast.error(`Failed to push questions to test: ${err?.message ?? "unknown error"}`);
+        toast.error(`Failed to push questions to test: ${(err as Error)?.message ?? "unknown error"}`);
       }
     }
 
@@ -463,6 +589,7 @@ const DocxBulkImportDialog = ({
       })
       .eq("id", batchId);
 
+    if (okCount > 0) saveSetup(setup);
     setImported({ ok: okCount, failed: failCount });
     setStep("done");
     if (okCount > 0) {
@@ -471,43 +598,54 @@ const DocxBulkImportDialog = ({
     }
   };
 
-  // Build a blob-url HTML preview for parsed images
-  const previewHtml = (html: string, images: DocxImage[]) =>
-    html.replace(/<span data-img="([^"]+)"><\/span>/g, (_m, id) => {
-      const img = images.find((i) => i.id === id);
-      if (!img) return "";
-      const ab = img.bytes.buffer.slice(
-        img.bytes.byteOffset,
-        img.bytes.byteOffset + img.bytes.byteLength,
-      ) as ArrayBuffer;
-      const blob = new Blob([ab], { type: img.contentType });
-      const url = URL.createObjectURL(blob);
-      return `<img src="${url}" alt="" class="inline-block max-h-32 rounded my-1" />`;
-    });
+  const handleImportClick = () => {
+    if (stats.blocking > 0) {
+      toast.error("Fix the questions marked with errors first.");
+      return;
+    }
+    const unreviewed = questions.length - stats.reviewed;
+    if (stats.errors > 0 || stats.warn > 0 || unreviewed > 0) {
+      setConfirmOpen(true);
+      return;
+    }
+    void runImport();
+  };
 
   const filteredTests = tests.filter((t) =>
     !testSearch ? true : t.title.toLowerCase().includes(testSearch.toLowerCase()),
   );
 
+  const chip = (f: Filter, label: string) => (
+    <button
+      type="button"
+      onClick={() => {
+        setFilter(f);
+        setPage(0);
+      }}
+      aria-pressed={filter === f}
+      className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+        filter === f ? "border-primary bg-primary text-primary-foreground" : "border-border bg-background text-foreground hover:bg-muted"
+      }`}
+    >
+      {label}
+    </button>
+  );
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-5xl rounded-2xl bg-card border border-border shadow-2xl max-h-[92vh] overflow-hidden flex flex-col">
+      <div className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between p-4 border-b border-border">
+        <div className="flex items-center justify-between border-b border-border p-4">
           <div className="flex items-center gap-2">
             <div className="rounded-lg bg-primary/10 p-2">
               <FileText className="h-4 w-4 text-primary" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-foreground">
-                Master method — bulk import from Word (.docx)
-              </h2>
+              <h2 className="text-base font-bold text-foreground">Master method — bulk import from Word (.docx)</h2>
               <p className="text-xs text-muted-foreground">
-                {step === "upload" &&
-                  "Bansal format — parses numbered questions with (1)–(4) options, Answer line, MCQ/Integer/Numerical/Match"}
-                {step === "preview" && `Preview · ${fileName}`}
-                {step === "uploading" &&
-                  `Uploading images… ${imgProgress.done}/${imgProgress.total}`}
+                {step === "upload" && "Step 1: choose the filters, then upload — they apply to every question in the file"}
+                {step === "preview" && `Step 2: compare with Word, fix anything that differs, then import · ${fileName}`}
+                {step === "uploading" && `Uploading images… ${imgProgress.done}/${imgProgress.total}`}
                 {step === "saving" && "Saving questions…"}
                 {step === "done" && "Import complete"}
               </p>
@@ -516,6 +654,7 @@ const DocxBulkImportDialog = ({
           <button
             onClick={handleClose}
             disabled={step === "uploading" || step === "saving"}
+            aria-label="Close"
             className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
           >
             <X className="h-4 w-4" />
@@ -526,22 +665,59 @@ const DocxBulkImportDialog = ({
         <div className="flex-1 overflow-auto p-4">
           {step === "upload" && (
             <div className="space-y-4">
+              <ImportSetupForm
+                value={setup}
+                onChange={setSetup}
+                topicSuggestions={topicSug}
+                subtopicSuggestions={subtopicSug}
+                resolvedStyle={optionStyle}
+                disabled={parsing}
+              />
+
+              {!testId && (
+                <PushToTest
+                  checked={alsoPushToTest}
+                  onChecked={setAlsoPushToTest}
+                  search={testSearch}
+                  onSearch={setTestSearch}
+                  tests={filteredTests}
+                  selected={selectedTestId}
+                  onSelect={setSelectedTestId}
+                />
+              )}
+
               <div
-                className="rounded-xl border-2 border-dashed border-border bg-muted/30 p-10 text-center cursor-pointer hover:border-primary/50 transition"
-                onClick={() => fileRef.current?.click()}
+                role="button"
+                tabIndex={missing.length ? -1 : 0}
+                aria-disabled={missing.length > 0}
+                onKeyDown={(e) => {
+                  if ((e.key === "Enter" || e.key === " ") && !missing.length) fileRef.current?.click();
+                }}
+                className={`rounded-xl border-2 border-dashed p-10 text-center transition ${
+                  missing.length
+                    ? "cursor-not-allowed border-border bg-muted/20 opacity-70"
+                    : "cursor-pointer border-border bg-muted/30 hover:border-primary/50"
+                }`}
+                onClick={() => {
+                  if (missing.length) {
+                    toast.error(`Choose ${missing.join(", ")} first.`);
+                    return;
+                  }
+                  fileRef.current?.click();
+                }}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
                   const f = e.dataTransfer.files?.[0];
-                  if (f) handleFile(f);
+                  if (f) void handleFile(f);
                 }}
               >
-                <Upload className="h-10 w-10 mx-auto text-muted-foreground mb-3" />
+                <Upload className="mx-auto mb-3 h-10 w-10 text-muted-foreground" />
                 <p className="text-sm font-semibold text-foreground">
-                  Drop .docx here or click to browse
+                  {missing.length ? `Choose ${missing.join(", ")} above to enable upload` : "Drop .docx here or click to browse"}
                 </p>
-                <p className="text-xs text-muted-foreground mt-1">
-                  Max 25 MB. Images, LaTeX (<code>$x^2$</code>), and Word equations are all preserved.
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Max 25 MB. Images, LaTeX (<code>$x^2$</code>), Word equations, bold, italic, subscripts and superscripts are preserved.
                 </p>
                 <input
                   ref={fileRef}
@@ -550,7 +726,7 @@ const DocxBulkImportDialog = ({
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) handleFile(f);
+                    if (f) void handleFile(f);
                   }}
                 />
                 {parsing && (
@@ -561,13 +737,13 @@ const DocxBulkImportDialog = ({
                 )}
               </div>
               {errorMsg && (
-                <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
-                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>{errorMsg}</span>
                 </div>
               )}
-              <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground space-y-2">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="font-semibold text-foreground">Master Question Template — one block per question</p>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -587,9 +763,9 @@ const DocxBulkImportDialog = ({
                   </div>
                 </div>
                 <p>
-                  Supports <b>SCQ</b>, <b>MCQ</b>, <b>Integer</b> (value or range), <b>Numerical/Decimal</b> (value or range),
-                  and <b>Match the Following</b> — with images and LaTeX in stems, options, and solutions.
-                  Click <b>View instructions</b> for the full guide, or download the template and replace the example questions.
+                  Supports <b>SCQ</b>, <b>MCQ</b>, <b>Integer</b> (value or range), <b>Numerical/Decimal</b> (value or range), and{" "}
+                  <b>Match the Following</b> — with images and LaTeX in stems, options, and solutions. Click <b>View instructions</b> for the
+                  full guide, or download the template and replace the example questions.
                 </p>
                 {errorMsg && (
                   <p className="text-amber-700">
@@ -602,301 +778,129 @@ const DocxBulkImportDialog = ({
 
           {step === "preview" && (
             <div className="space-y-3">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="flex items-center gap-3 rounded-lg border border-border bg-muted/30 p-3">
-                  <div className="flex-1">
-                    <label className="text-xs font-semibold text-foreground">
-                      Subject (applied to questions without a topic)
-                    </label>
-                    <select
-                      value={subject}
-                      onChange={(e) => setSubject(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-border bg-background px-2 py-1.5 text-xs outline-none"
-                    >
-                      {SUBJECTS.map((s) => (
-                        <option key={s} value={s}>
-                          {s}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="flex-1">
-                    <label className="text-xs font-semibold text-foreground">
-                      Fallback topic
-                    </label>
-                    <input
-                      value={topic}
-                      onChange={(e) => setTopic(e.target.value)}
-                      placeholder="e.g. Kinematics"
-                      className="mt-1 w-full rounded-lg border border-border bg-background px-2 py-1.5 text-xs outline-none"
-                    />
-                  </div>
+              <details className="rounded-lg border border-border bg-muted/30 p-3">
+                <summary className="cursor-pointer text-xs font-semibold text-foreground">
+                  Import settings: {setup.subject || "—"} · Class {setup.classLevel || "—"} · {setup.stream || "—"}
+                  {setup.topic ? ` · ${setup.topic}` : ""}
+                  {setup.subtopic ? ` › ${setup.subtopic}` : ""} · {setup.difficulty} ·{" "}
+                  {optionStyle === "numeric" ? "options 1 2 3 4" : "options A B C D"} — click to change
+                </summary>
+                <div className="mt-3">
+                  <ImportSetupForm
+                    value={setup}
+                    onChange={setSetup}
+                    topicSuggestions={topicSug}
+                    subtopicSuggestions={subtopicSug}
+                    resolvedStyle={optionStyle}
+                  />
                 </div>
+              </details>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-lg border border-border bg-muted/30 p-3 md:col-span-2">
-                  <div>
-                    <label className="text-xs font-semibold text-foreground">Class</label>
-                    <select
-                      value={classLevel}
-                      onChange={(e) => setClassLevel(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-border bg-background px-2 py-1.5 text-xs outline-none"
-                    >
-                      <option value="">Unclassified</option>
-                      {QUESTION_BANK_CLASSES.map((c) => <option key={c} value={c}>{c}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold text-foreground">Stream</label>
-                    <select
-                      value={stream}
-                      onChange={(e) => setStream(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-border bg-background px-2 py-1.5 text-xs outline-none"
-                    >
-                      <option value="">Unclassified</option>
-                      {STREAMS.map((s) => <option key={s} value={s}>{s}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold text-foreground">Test Type</label>
-                    <select
-                      value={testType}
-                      onChange={(e) => setTestType(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-border bg-background px-2 py-1.5 text-xs outline-none"
-                    >
-                      <option value="">Unclassified</option>
-                      {TEST_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
-                    </select>
-                  </div>
-                  <p className="sm:col-span-3 text-[10px] text-muted-foreground">
-                    Applied to every question this import saves to the Question Bank.
-                  </p>
-                </div>
-
-                {!testId && (
-                  <div className="rounded-lg border border-border bg-muted/30 p-3">
-                    <label className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                      <input
-                        type="checkbox"
-                        checked={alsoPushToTest}
-                        onChange={(e) => setAlsoPushToTest(e.target.checked)}
-                      />
-                      Also push imported questions into a test
-                    </label>
-                    {alsoPushToTest && (
-                      <div className="mt-2 space-y-2">
-                        <div className="relative">
-                          <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-muted-foreground" />
-                          <input
-                            value={testSearch}
-                            onChange={(e) => setTestSearch(e.target.value)}
-                            placeholder="Search tests…"
-                            className="w-full rounded-lg border border-border bg-background pl-6 pr-2 py-1.5 text-xs outline-none"
-                          />
-                        </div>
-                        <div className="max-h-32 overflow-auto rounded-lg border border-border bg-background">
-                          {filteredTests.length === 0 ? (
-                            <p className="p-2 text-xs text-muted-foreground">
-                              No tests match.
-                            </p>
-                          ) : (
-                            filteredTests.map((t) => (
-                              <button
-                                key={t.id}
-                                onClick={() => setSelectedTestId(t.id)}
-                                className={`w-full text-left px-2 py-1.5 text-xs hover:bg-muted ${
-                                  selectedTestId === t.id
-                                    ? "bg-primary/10 text-primary font-semibold"
-                                    : "text-foreground"
-                                }`}
-                              >
-                                {t.title}
-                              </button>
-                            ))
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              {!testId && (
+                <PushToTest
+                  checked={alsoPushToTest}
+                  onChecked={setAlsoPushToTest}
+                  search={testSearch}
+                  onSearch={setTestSearch}
+                  tests={filteredTests}
+                  selected={selectedTestId}
+                  onSelect={setSelectedTestId}
+                />
+              )}
 
               {warnings.length > 0 && (
-                <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800 space-y-1">
+                <div className="space-y-1 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800">
                   <div className="flex items-center gap-1 font-semibold">
-                    <FileWarning className="h-3.5 w-3.5" /> Parser warnings
+                    <FileWarning className="h-3.5 w-3.5" /> Parser notes
                   </div>
                   {warnings.slice(0, 8).map((w, i) => (
                     <p key={i}>• {w}</p>
                   ))}
-                  {warnings.length > 8 && (
-                    <p>… and {warnings.length - 8} more</p>
-                  )}
+                  {warnings.length > 8 && <p>… and {warnings.length - 8} more</p>}
                 </div>
               )}
 
-              <div className="text-xs text-muted-foreground">
-                Parsed{" "}
-                <span className="font-bold text-foreground">{questions.length}</span>{" "}
-                question{questions.length === 1 ? "" : "s"} with{" "}
-                <span className="font-bold text-foreground">
-                  {questions.reduce((s, q) => s + q.images.length, 0)}
-                </span>{" "}
-                image{questions.reduce((s, q) => s + q.images.length, 0) === 1 ? "" : "s"}
+              {/* Summary + filters */}
+              <div className="sticky top-0 z-10 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card/95 p-2 backdrop-blur">
+                <span className="text-xs text-muted-foreground">
+                  <b className="text-foreground">{questions.length}</b> question{questions.length === 1 ? "" : "s"} ·{" "}
+                  <b className={stats.errors ? "text-destructive" : "text-foreground"}>{stats.errors}</b> error
+                  {stats.errors === 1 ? "" : "s"} · <b className={stats.warn ? "text-amber-700" : "text-foreground"}>{stats.warn}</b>{" "}
+                  warning{stats.warn === 1 ? "" : "s"} · <b className="text-foreground">{stats.reviewed}</b>/{questions.length} reviewed
+                </span>
+                <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                  {chip("all", "All")}
+                  {chip("attention", `Needs attention (${stats.attention})`)}
+                  {chip("unreviewed", `Not reviewed (${questions.length - stats.reviewed})`)}
+                  <button
+                    type="button"
+                    onClick={() => setReviewed(new Set(questions.map((q) => q.uid)))}
+                    className="rounded-full border border-border bg-background px-2.5 py-1 text-[11px] font-semibold hover:bg-muted"
+                  >
+                    Mark all reviewed
+                  </button>
+                </div>
               </div>
 
               <div className="space-y-3">
-                {questions.map((q, idx) => (
-                  <div
-                    key={idx}
-                    className="rounded-lg border border-border bg-card p-3 space-y-2"
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-bold text-primary">
-                        Q{q.number}
-                      </span>
-                      <select
-                        value={q.type}
-                        onChange={(e) =>
-                          updateQ(idx, { type: e.target.value as any })
-                        }
-                        className="rounded-md border border-border bg-background px-2 py-0.5 text-[11px] outline-none"
-                      >
-                        <option value="mcq-single">MCQ (single)</option>
-                        <option value="mcq-multi">MCQ (multi-correct)</option>
-                        <option value="integer">Integer</option>
-                        <option value="numerical">Numerical</option>
-                        <option value="match-following">Match the Following</option>
-                      </select>
-                      {q.topic && (
-                        <span className="rounded-md bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                          {q.topic}
-                        </span>
-                      )}
-                      <span className="text-[11px] text-muted-foreground">
-                        Answer:{" "}
-                        <span className="font-semibold text-foreground">
-                          {q.correctRaw ?? "—"}
-                        </span>
-                      </span>
-                      <span className="text-[11px] text-muted-foreground">
-                        Images: {q.images.length}
-                      </span>
-                      <button
-                        onClick={() => removeQ(idx)}
-                        className="ml-auto rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                        title="Remove"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-
-                    <MathRenderer
-                      className="text-xs text-foreground prose prose-sm max-w-none [&_img]:inline-block [&_img]:max-h-32 [&_img]:rounded"
-                      content={previewHtml(q.stemHtml, q.images)}
-                    />
-
-                    {q.type === "match-following" && q.matchLeft && (
-                      <div className="grid grid-cols-2 gap-3 rounded-md border border-border bg-muted/30 p-2">
-                        <div>
-                          <p className="text-[10px] font-bold text-muted-foreground mb-1">
-                            Column A
-                          </p>
-                          <ul className="space-y-1 text-[11px]">
-                            {q.matchLeft.map((m) => (
-                              <li key={m.key}>
-                                <span className="font-semibold">({m.key})</span>{" "}
-                                <MathRenderer
-                                  inline
-                                  className="[&_img]:max-h-16 [&_img]:inline-block"
-                                  content={previewHtml(m.text, q.images)}
-                                />
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                        <div>
-                          <p className="text-[10px] font-bold text-muted-foreground mb-1">
-                            Column B
-                          </p>
-                          <ul className="space-y-1 text-[11px]">
-                            {q.options.map((opt, i) => (
-                              <li key={opt.id}>
-                                <span className="font-semibold">
-                                  ({String.fromCharCode(80 + i)})
-                                </span>{" "}
-                                <MathRenderer
-                                  inline
-                                  className="[&_img]:max-h-16 [&_img]:inline-block"
-                                  content={previewHtml(opt.text, q.images)}
-                                />
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                        {q.correctMap && (
-                          <div className="col-span-2 text-[10px] text-muted-foreground">
-                            Mapping:{" "}
-                            <span className="font-semibold text-foreground">
-                              {Object.entries(q.correctMap)
-                                .map(([k, v]) => `${k}→${v}`)
-                                .join(", ")}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {q.type !== "match-following" && q.options.length > 0 && (
-                      <ul className="text-[11px] text-muted-foreground space-y-0.5 pl-3">
-                        {q.options.map((opt) => (
-                          <li key={opt.id} className="flex items-start gap-1">
-                            <span className="font-semibold text-foreground shrink-0">
-                              ({String.fromCharCode(65 + opt.id)})
-                            </span>
-                            <MathRenderer
-                              inline
-                              className="flex-1 [&_img]:inline-block [&_img]:max-h-20 [&_img]:rounded"
-                              content={previewHtml(opt.text, q.images)}
-                            />
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-
-                    {q.solutionHtml && (
-                      <details className="text-[11px] text-muted-foreground">
-                        <summary className="cursor-pointer font-semibold">
-                          Solution
-                        </summary>
-                        <MathRenderer
-                          className="mt-1 rounded bg-muted/40 p-2 [&_img]:max-h-24 [&_img]:inline-block"
-                          content={previewHtml(q.solutionHtml, q.images)}
-                        />
-                      </details>
-                    )}
-                  </div>
+                {pageItems.length === 0 && (
+                  <p className="rounded-lg border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                    {questions.length === 0 ? "No questions left to import." : "Nothing matches this filter."}
+                  </p>
+                )}
+                {pageItems.map((q) => (
+                  <ImportQuestionCard
+                    key={q.uid}
+                    q={q}
+                    index={questions.indexOf(q)}
+                    issues={issuesFor(q)}
+                    reviewed={reviewed.has(q.uid)}
+                    optionStyle={optionStyle}
+                    onToggleReviewed={toggleReviewed}
+                    onEdit={setEditingUid}
+                    onRemove={removeQ}
+                    onTypeChange={changeType}
+                  />
                 ))}
               </div>
+
+              {pageCount > 1 && (
+                <div className="flex items-center justify-center gap-3 pt-1 text-xs">
+                  <button
+                    type="button"
+                    disabled={safePage === 0}
+                    onClick={() => setPage(safePage - 1)}
+                    className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-semibold hover:bg-muted disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-3 w-3" /> Prev
+                  </button>
+                  <span className="text-muted-foreground">
+                    Page {safePage + 1} of {pageCount}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePage >= pageCount - 1}
+                    onClick={() => setPage(safePage + 1)}
+                    className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-semibold hover:bg-muted disabled:opacity-40"
+                  >
+                    Next <ChevronRight className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
           {(step === "uploading" || step === "saving") && (
             <div className="flex flex-col items-center justify-center py-12">
-              <Loader2 className="h-10 w-10 animate-spin text-primary mb-3" />
+              <Loader2 className="mb-3 h-10 w-10 animate-spin text-primary" />
               <p className="text-sm font-semibold">
-                {step === "uploading"
-                  ? `Uploading images ${imgProgress.done}/${imgProgress.total}`
-                  : "Saving questions…"}
+                {step === "uploading" ? `Uploading images ${imgProgress.done}/${imgProgress.total}` : "Saving questions…"}
               </p>
               {imgProgress.total > 0 && step === "uploading" && (
-                <div className="mt-3 w-64 h-2 rounded-full bg-muted overflow-hidden">
+                <div className="mt-3 h-2 w-64 overflow-hidden rounded-full bg-muted">
                   <div
                     className="h-full bg-primary transition-all"
-                    style={{
-                      width: `${Math.round(
-                        (imgProgress.done / Math.max(1, imgProgress.total)) * 100,
-                      )}%`,
-                    }}
+                    style={{ width: `${Math.round((imgProgress.done / Math.max(1, imgProgress.total)) * 100)}%` }}
                   />
                 </div>
               )}
@@ -905,16 +909,12 @@ const DocxBulkImportDialog = ({
 
           {step === "done" && (
             <div className="flex flex-col items-center justify-center py-10 text-center">
-              <CheckCircle2 className="h-12 w-12 text-emerald-500 mb-3" />
+              <CheckCircle2 className="mb-3 h-12 w-12 text-emerald-500" />
               <p className="text-base font-bold text-foreground">
                 {imported.ok} question{imported.ok === 1 ? "" : "s"} imported
               </p>
-              {imported.failed > 0 && (
-                <p className="text-xs text-destructive mt-1">
-                  {imported.failed} failed
-                </p>
-              )}
-              <p className="text-xs text-muted-foreground mt-2">
+              {imported.failed > 0 && <p className="mt-1 text-xs text-destructive">{imported.failed} failed</p>}
+              <p className="mt-2 text-xs text-muted-foreground">
                 {testId || alsoPushToTest
                   ? "Questions saved to the bank and pushed into the chosen test."
                   : "Questions saved to the Question Bank."}
@@ -924,9 +924,14 @@ const DocxBulkImportDialog = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 p-3 border-t border-border bg-muted/30">
+        <div className="flex items-center justify-end gap-2 border-t border-border bg-muted/30 p-3">
           {step === "preview" && (
             <>
+              {stats.blocking > 0 && (
+                <span className="mr-auto text-[11px] font-semibold text-destructive">
+                  {stats.blocking} problem{stats.blocking === 1 ? "" : "s"} must be fixed before importing
+                </span>
+              )}
               <button
                 onClick={reset}
                 className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-muted"
@@ -934,28 +939,116 @@ const DocxBulkImportDialog = ({
                 Start over
               </button>
               <button
-                onClick={handleConfirm}
-                disabled={questions.length === 0}
+                onClick={handleImportClick}
+                disabled={questions.length === 0 || stats.blocking > 0}
                 className="inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground disabled:opacity-50"
               >
-                Import {questions.length} question
-                {questions.length === 1 ? "" : "s"}
+                Import {questions.length} question{questions.length === 1 ? "" : "s"}
               </button>
             </>
           )}
           {step === "done" && (
-            <button
-              onClick={handleClose}
-              className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground"
-            >
+            <button onClick={handleClose} className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground">
               Close
             </button>
           )}
         </div>
       </div>
+
+      {editingItem && (
+        <QuestionEditDialog
+          key={editingItem.uid}
+          item={editingItem}
+          optionStyle={optionStyle}
+          onClose={() => setEditingUid(null)}
+          onSave={(uid, patch) => {
+            updateQ(uid, patch);
+            setEditingUid(null);
+          }}
+        />
+      )}
+
+      {confirmOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4" role="alertdialog" aria-modal="true" aria-label="Confirm import">
+          <div className="w-full max-w-md space-y-3 rounded-2xl border border-border bg-card p-5 shadow-2xl">
+            <h3 className="text-sm font-bold text-foreground">Import {questions.length} questions?</h3>
+            <ul className="space-y-1 text-xs text-muted-foreground">
+              {stats.errors > 0 && <li className="text-destructive">• {stats.errors} error(s) remain (e.g. equations that cannot be shown).</li>}
+              {stats.warn > 0 && <li className="text-amber-800">• {stats.warn} warning(s) remain.</li>}
+              {questions.length - stats.reviewed > 0 && <li>• {questions.length - stats.reviewed} question(s) not marked as reviewed.</li>}
+            </ul>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => {
+                  setConfirmOpen(false);
+                  setFilter(stats.attention > 0 ? "attention" : "unreviewed");
+                  setPage(0);
+                }}
+                className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-semibold hover:bg-muted"
+              >
+                Go back and review
+              </button>
+              <button onClick={() => void runImport()} className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground">
+                Import anyway
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <MasterImportInstructions open={showInstructions} onClose={() => setShowInstructions(false)} />
     </div>
   );
 };
+
+type PushProps = {
+  checked: boolean;
+  onChecked: (v: boolean) => void;
+  search: string;
+  onSearch: (v: string) => void;
+  tests: TestRow[];
+  selected: string | null;
+  onSelect: (id: string) => void;
+};
+
+const PushToTest = ({ checked, onChecked, search, onSearch, tests, selected, onSelect }: PushProps) => (
+  <div className="rounded-lg border border-border bg-muted/30 p-3">
+    <label className="flex items-center gap-2 text-xs font-semibold text-foreground">
+      <input type="checkbox" checked={checked} onChange={(e) => onChecked(e.target.checked)} />
+      Also push imported questions into a test
+    </label>
+    {checked && (
+      <div className="mt-2 space-y-2">
+        <div className="relative">
+          <Search className="absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-muted-foreground" />
+          <input
+            value={search}
+            onChange={(e) => onSearch(e.target.value)}
+            placeholder="Search tests…"
+            className="w-full rounded-lg border border-border bg-background py-1.5 pl-6 pr-2 text-xs outline-none"
+          />
+        </div>
+        <div className="max-h-32 overflow-auto rounded-lg border border-border bg-background">
+          {tests.length === 0 ? (
+            <p className="p-2 text-xs text-muted-foreground">No tests match.</p>
+          ) : (
+            tests.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => onSelect(t.id)}
+                className={`w-full px-2 py-1.5 text-left text-xs hover:bg-muted ${
+                  selected === t.id ? "bg-primary/10 font-semibold text-primary" : "text-foreground"
+                }`}
+              >
+                {t.title}
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    )}
+  </div>
+);
 
 export default DocxBulkImportDialog;

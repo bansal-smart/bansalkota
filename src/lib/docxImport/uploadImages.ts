@@ -78,24 +78,13 @@ export const removeOrphanedBatchImages = async (batchId: string): Promise<void> 
  * `src` points at the uploaded public URL.
  */
 export const replaceMarkersWithUrls = (html: string, images: DocxImage[]): string => {
-  if (!html) return html;
-  const tmp = document.createElement("div");
-  tmp.innerHTML = html;
-  for (const marker of Array.from(tmp.querySelectorAll("[data-img]"))) {
-    const id = marker.getAttribute("data-img");
-    const img = images.find((i) => i.id === id);
-    if (img?.publicUrl) {
-      const node = document.createElement("img");
-      node.src = img.publicUrl;
-      node.alt = "";
-      node.loading = "lazy";
-      node.className = "inline-block max-h-48 rounded-md my-1";
-      marker.replaceWith(node);
-    } else {
-      marker.remove();
-    }
-  }
-  return tmp.innerHTML;
+  if (!html || !html.includes("data-img")) return html;
+  // String replacement (not innerHTML round-trip) so the stored text keeps its
+  // raw `<`, `&` and `$…$` exactly as written.
+  return html.replace(/<span\s+data-img="([^"]*)"\s*><\/span>/g, (_m, id: string) => {
+    const url = images.find((i) => i.id === id)?.publicUrl;
+    return url ? `<img src="${url.replace(/"/g, "&quot;")}" alt="" loading="lazy" />` : "";
+  });
 };
 
 /** Return the first image url for a slot (used for legacy single-image columns). */

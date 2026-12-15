@@ -19,6 +19,8 @@
 // An admin can override the detected type in the preview dialog.
 
 import mammoth from "mammoth";
+import { htmlToStorage, storageToPlain } from "@/lib/richContent";
+import { mapSymbolFont } from "./symbolFont";
 import type {
   DocxImage,
   ParsedDocxQuestion,
@@ -30,12 +32,6 @@ export type CommonParseResult = {
   warnings: string[];
   totalImages: number;
   detectedOptionStyle: "numeric" | "alpha" | null;
-};
-
-const stripTags = (html: string) => {
-  const tmp = document.createElement("div");
-  tmp.innerHTML = html;
-  return (tmp.textContent || "").replace(/\u00a0/g, " ").trim();
 };
 
 const dataUrlToBytes = (
@@ -125,6 +121,7 @@ export const parseCommonDocxQuestions = async (
   const result = await mammoth.convertToHtml(
     { arrayBuffer: buffer },
     {
+      styleMap: ["u => u", "strike => s"],
       convertImage: mammoth.images.imgElement((image) =>
         image.read("base64").then((data) => ({
           src: `data:${image.contentType};base64,${data}`,
@@ -141,7 +138,7 @@ export const parseCommonDocxQuestions = async (
 
   const parser = new DOMParser();
   const doc = parser.parseFromString(
-    `<div id="root">${result.value}</div>`,
+    `<div id="root">${mapSymbolFont(result.value)}</div>`,
     "text/html",
   );
   const root = doc.getElementById("root")!;
@@ -172,8 +169,9 @@ export const parseCommonDocxQuestions = async (
     const number = parseInt(numMatch[0], 10);
     const idPrefix = `cq${number}`;
     const collected: DocxImage[] = [];
-    const stemHtml = extractStemImages(col2Html, collected, idPrefix);
-    const stemText = stripTags(stemHtml).replace(/\s+/g, " ").trim();
+    // Storage format: entities decoded, bold/italic/sub/sup kept, math cleaned.
+    const stemHtml = htmlToStorage(extractStemImages(col2Html, collected, idPrefix));
+    const stemText = storageToPlain(stemHtml);
 
     const { type, correctAnswer } = detectType(col3Text);
     if (!col3Text) {

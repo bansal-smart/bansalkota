@@ -1,3 +1,4 @@
+import MathRenderer from "@/components/MathRenderer";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { ArrowLeft, CheckCircle2, Loader2, MinusCircle, Printer, Sparkles, XCircle } from "lucide-react";
@@ -329,7 +330,7 @@ const TestResponseSheetPage = () => {
                 {data.released && q.explanation && (
                   <details className="mt-4 rounded-lg border border-border bg-muted/30 p-3">
                     <summary className="cursor-pointer text-xs font-bold text-foreground">Solution / Explanation</summary>
-                    <div className="prose prose-sm mt-2 max-w-none text-foreground" dangerouslySetInnerHTML={{ __html: q.explanation }} />
+                    <MathRenderer className="prose prose-sm mt-2 max-w-none text-foreground" content={q.explanation} />
                     {q.solution_image_url && (
                       <TestImage src={q.solution_image_url} alt="Solution" className="mt-2 max-h-[400px] rounded border border-border" />
                     )}

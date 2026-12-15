@@ -3436,6 +3436,7 @@ export type Database = {
           solution_image_url: string | null
           source_filename: string | null
           stream: string | null
+          subtopic: string | null
           subject: string
           tags: string[]
           test_type: string | null
@@ -3469,6 +3470,7 @@ export type Database = {
           solution_image_url?: string | null
           source_filename?: string | null
           stream?: string | null
+          subtopic?: string | null
           subject: string
           tags?: string[]
           test_type?: string | null
@@ -3502,6 +3504,7 @@ export type Database = {
           solution_image_url?: string | null
           source_filename?: string | null
           stream?: string | null
+          subtopic?: string | null
           subject?: string
           tags?: string[]
           test_type?: string | null

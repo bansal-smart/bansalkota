@@ -41,70 +41,25 @@
 
 import mammoth from "mammoth";
 import JSZip from "jszip";
+import { rewriteOmmlInXml, OMML_OPEN, OMML_CLOSE } from "./omml";
+import { mapSymbolFont } from "./symbolFont";
+import { htmlToStorage, splitMath, storageToPlain } from "@/lib/richContent";
 
 // ---------------------------------------------------------------------------
 // OMML → LaTeX preprocessor
 // ---------------------------------------------------------------------------
-// Word's native equation editor stores formulas as OMML (<m:oMath>). mammoth
-// drops these entirely. In the JEE master files the OMML <m:t> text nodes
-// already hold raw LaTeX source (`\frac`, `\sqrt`, `\left(`, `_0`, …), so we
-// concatenate every <m:t> inside each <m:oMath> / <m:oMathPara>, wrap with
-// `$…$` (inline) or `$$…$$` (display), and rewrite the docx XML in place
-// before handing it to mammoth. MathRenderer (KaTeX) renders it downstream.
+// Word's native equation editor stores formulas as OMML (<m:oMath>); mammoth
+// drops these entirely. The structure-aware converter in ./omml.ts rewrites each
+// equation as `$latex$` text in word/document.xml before mammoth runs.
 
-const decodeXmlEntities = (s: string) =>
-  s
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(parseInt(d, 10)))
-    .replace(/&amp;/g, "&");
-
-const ommlInnerToLatex = (innerXml: string): string => {
-  const parts: string[] = [];
-  const re = /<m:t\b[^>]*>([\s\S]*?)<\/m:t>/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(innerXml)) !== null) {
-    parts.push(decodeXmlEntities(m[1]));
-  }
-  return parts.join("").trim();
-};
-
-const escapeXmlText = (s: string) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-const rewriteOmmlInXml = (xml: string): string => {
-  // Display equations first (oMathPara wraps oMath).
-  xml = xml.replace(
-    /<m:oMathPara\b[^>]*>([\s\S]*?)<\/m:oMathPara>/g,
-    (_full, inner) => {
-      const latex = ommlInnerToLatex(inner);
-      if (!latex) return "";
-      return `<w:r><w:t xml:space="preserve"> $$${escapeXmlText(latex)}$$ </w:t></w:r>`;
-    },
-  );
-  // Remaining inline equations.
-  xml = xml.replace(
-    /<m:oMath\b[^>]*>([\s\S]*?)<\/m:oMath>/g,
-    (_full, inner) => {
-      const latex = ommlInnerToLatex(inner);
-      if (!latex) return "";
-      return `<w:r><w:t xml:space="preserve"> $${escapeXmlText(latex)}$ </w:t></w:r>`;
-    },
-  );
-  return xml;
-};
-
-const preprocessDocxBuffer = async (buffer: ArrayBuffer): Promise<ArrayBuffer> => {
+const preprocessDocxBuffer = async (buffer: ArrayBuffer, warnings: string[] = []): Promise<ArrayBuffer> => {
   try {
     const zip = await JSZip.loadAsync(buffer);
     const docFile = zip.file("word/document.xml");
     if (!docFile) return buffer;
     const xml = await docFile.async("string");
     if (!/<m:oMath\b/.test(xml)) return buffer;
-    const rewritten = rewriteOmmlInXml(xml);
+    const rewritten = rewriteOmmlInXml(xml, warnings);
     zip.file("word/document.xml", rewritten);
     return await zip.generateAsync({ type: "arraybuffer", compression: "STORE" });
   } catch {
@@ -167,7 +122,12 @@ export type ParsedDocxQuestion = {
 
   // Metadata
   topic?: string;
+  subtopic?: string;
+  difficulty?: "easy" | "medium" | "hard";
   subject?: string;
+
+  /** The question's paragraphs exactly as Word delivered them (for the side-by-side preview). */
+  sourceHtml?: string;
 
   // Images for all slots
   images: DocxImage[];
@@ -246,8 +206,10 @@ const STRIP_OPTION_PREFIX =
   /^\s*(?:<(?:strong|b|em|i|u|span)[^>]*>\s*)*\(?\s*([A-Da-d1-4])\s*\)?[.)]?\s*(?:<\/(?:strong|b|em|i|u|span)>\s*)*/;
 
 const stripOptionPrefix = (html: string): { key: string; html: string } | null => {
-  const txt = stripTags(html);
-  const m = txt.match(/^\s*\(?\s*([A-Da-d1-4])\s*\)?[.)]?\s+/);
+  const txt = stripTags(html).replace(/[\u27ea\u27eb]/g, "");
+  // "(1) text", "(1)text" or the bare "A. text" / "1) text" forms.
+  const m =
+    txt.match(/^\s*\(\s*([A-Da-d1-4])\s*\)\s*/) ?? txt.match(/^\s*\(?\s*([A-Da-d1-4])\s*\)?[.)]?\s+/);
   if (!m) return null;
   const key = m[1].toUpperCase();
   // Try to chop the HTML by matching the prefix in the underlying text.
@@ -274,6 +236,18 @@ const stripOptionPrefix = (html: string): { key: string; html: string } | null =
 const extractTopic = (text: string): string | null => {
   const m = text.match(/^\s*topic\s*[:\-–]\s*(.+?)\s*$/i);
   return m ? m[1].trim() : null;
+};
+
+const extractSubtopic = (text: string): string | null => {
+  const m = text.match(/^\s*sub[\s-]?topic\s*[:\-–]\s*(.+?)\s*$/i);
+  return m ? m[1].trim() : null;
+};
+
+const extractDifficulty = (text: string): "easy" | "medium" | "hard" | null => {
+  const m = text.match(/^\s*difficulty\s*[:\-–]\s*(easy|medium|moderate|hard|difficult)\s*$/i);
+  if (!m) return null;
+  const v = m[1].toLowerCase();
+  return v === "easy" ? "easy" : v === "hard" || v === "difficult" ? "hard" : "medium";
 };
 
 // Extract an explicit `Type: SCQ|MCQ|Integer|Numerical|Decimal|Match` tag.
@@ -433,6 +407,50 @@ const isTrueFalseSection = (text: string): boolean =>
   /true\s+(and|or|\/)\s+false/i.test(text);
 
 
+/**
+ * One paragraph holding several options — "(1) 5  (2) 6  (3) 7  (4) 8" — is split
+ * into one HTML piece per option. Only splits when the markers appear in
+ * sequence ((1)(2)(3).. or (A)(B)(C)..) and never inside `$math$`.
+ */
+const splitInlineOptions = (html: string, nextKey?: string): string[] | null => {
+  const alpha = /^\s*(?:<[^>]+>\s*)*\(\s*[A-D]\s*\)/.test(html);
+  const keys = alpha ? ["A", "B", "C", "D"] : ["1", "2", "3", "4"];
+  const mathRanges: [number, number][] = [];
+  const mre = /\$\$[\s\S]+?\$\$|\$[^$]+?\$/g;
+  let mm: RegExpExecArray | null;
+  while ((mm = mre.exec(html)) !== null) mathRanges.push([mm.index, mm.index + mm[0].length]);
+  const inMath = (i: number) => mathRanges.some(([a, b]) => i >= a && i < b);
+  const starts: number[] = [];
+  let from = 0;
+  for (let k = 0; k < keys.length; k++) {
+    const re = new RegExp(`\\(\\s*${keys[k]}\\s*\\)`, "g");
+    re.lastIndex = from;
+    let found = -1;
+    let r: RegExpExecArray | null;
+    while ((r = re.exec(html)) !== null) {
+      // later markers must be preceded by whitespace / a tag end, not glued to text
+      const prev = html[r.index - 1];
+      if (!inMath(r.index) && (k === 0 || prev === undefined || /[\s>;]/.test(prev))) {
+        found = r.index;
+        break;
+      }
+    }
+    if (found === -1) break;
+    starts.push(found);
+    from = found + 1;
+  }
+  if (starts.length < 2) return null;
+  // The next paragraph already starts with one of the "later" markers → those inline
+  // "(2)" / "(B)" are part of this option's text, not new options.
+  if (nextKey && keys.slice(1, starts.length).includes(nextKey.toUpperCase())) return null;
+  const pieces: string[] = [];
+  for (let k = 0; k < starts.length; k++) {
+    pieces.push(html.slice(k === 0 ? 0 : starts[k], k + 1 < starts.length ? starts[k + 1] : undefined));
+  }
+  // Each piece must itself look like an option (guards against "(1)" mentioned inside text).
+  return pieces.every((pc) => /^\s*(?:<[^>]+>\s*)*\(\s*[A-D1-4]\s*\)/.test(pc)) ? pieces : null;
+};
+
 type Block =
   | { kind: "p"; html: string; text: string; style: string }
   | { kind: "table"; el: HTMLTableElement };
@@ -447,7 +465,10 @@ const flattenBlocks = (root: Element): Block[] => {
     }
     if (tag === "p" || tag.startsWith("h") || tag === "div" || tag === "ul" || tag === "ol") {
       const html = child.innerHTML.trim();
-      const text = (child.textContent || "").replace(/\u00a0/g, " ").trim();
+      const text = (child.textContent || "")
+        .replace(/\u00a0/g, " ")
+        .replace(/[\u27ea\u27eb]/g, "")
+        .trim();
       if (html.length === 0 && !html.includes("<img")) continue;
       // mammoth styleMap below writes "p.q-stem" etc; pick first matching className
       const cls = (child.getAttribute("class") || "")
@@ -530,6 +551,10 @@ type Buffer = {
   passage: string | null;
   /** True when we should synthesize "True"/"False" options if none exist. */
   synthesizeTrueFalse: boolean;
+  subtopic: string | null;
+  difficulty: "easy" | "medium" | "hard" | null;
+  /** Original Word paragraphs of this question (side-by-side preview). */
+  src: string[];
 };
 
 const newBuffer = (
@@ -550,6 +575,9 @@ const newBuffer = (
   optionBlocks: [],
   passage: carryPassage ?? null,
   synthesizeTrueFalse: !!carryTrueFalse,
+  subtopic: null,
+  difficulty: null,
+  src: [],
 });
 
 
@@ -562,6 +590,44 @@ const KEY_TO_SLOT: Record<string, DocxImageSlot> = {
   "2": "optionB",
   "3": "optionC",
   "4": "optionD",
+};
+
+/** `$$x$$` sitting inside a sentence is meant to be inline — block display breaks the line. */
+const normalizeDisplayMath = (storage: string): string => {
+  const segs = splitMath(storage);
+  if (!segs.some((x) => x.type === "display")) return storage;
+  const lineEdge = (t: string, fromEnd: boolean) => {
+    const parts = t.split(/<br\s*\/?>/i);
+    return (fromEnd ? parts[parts.length - 1] : parts[0]).replace(/&nbsp;/g, " ").trim();
+  };
+  return segs
+    .map((seg, i) => {
+      if (seg.type !== "display") return seg.type === "inline" ? `$${seg.value}$` : seg.value;
+      const prev = segs[i - 1];
+      const next = segs[i + 1];
+      const before = prev && prev.type === "text" ? lineEdge(prev.value, true) : prev ? "x" : "";
+      const after = next && next.type === "text" ? lineEdge(next.value, false) : next ? "x" : "";
+      const inline = before !== "" || after !== "";
+      return inline ? `$\\displaystyle ${seg.value.trim()}$` : `$$${seg.value}$$`;
+    })
+    .join("");
+};
+
+/** Option / match-cell fractions render tiny in text style; make them readable. */
+const enlargeOptionMath = (storage: string): string =>
+  splitMath(storage)
+    .map((seg) => {
+      if (seg.type === "text") return seg.value;
+      if (seg.type === "display") return `$$${seg.value}$$`;
+      const needs = /\\over\b|\\frac\b|\\sqrt\b/.test(seg.value) && !/\\displaystyle|\\dfrac/.test(seg.value);
+      return needs ? `$\\displaystyle ${seg.value.trim()}$` : `$${seg.value}$`;
+    })
+    .join("");
+
+/** Storage-format conversion for a slot: entities, formatting, math clean-up. */
+const toStorage = (html: string, kind: "stem" | "option" | "solution"): string => {
+  const base = normalizeDisplayMath(htmlToStorage(html));
+  return kind === "option" ? enlargeOptionMath(base) : base;
 };
 
 const flushBuffer = (
@@ -586,14 +652,12 @@ const flushBuffer = (
   // 1) Stem (prefix shared paragraph passage if present)
   const stemParts: string[] = [];
   if (buf.passage) {
-    stemParts.push(
-      `<div class="passage" style="background:hsl(var(--muted));padding:8px;border-radius:6px;margin-bottom:8px;"><b>Passage:</b><br/>${buf.passage}</div>`,
-    );
+    stemParts.push(`<b>Passage:</b><br/>${buf.passage}<br/><br/>`);
   }
   stemParts.push(buf.stem.join("<br/>"));
   const rawStemHtml = stemParts.join("");
-  const stemHtml = extractImages(rawStemHtml, "stem", collected, idPrefix);
-  const stemText = stripTags(stemHtml).replace(/\s+/g, " ").trim();
+  const stemHtml = toStorage(extractImages(rawStemHtml, "stem", collected, idPrefix), "stem");
+  const stemText = storageToPlain(stemHtml);
 
   // 1b) Synthesize True/False options for true-false sections.
   if (buf.synthesizeTrueFalse && buf.options.length === 0) {
@@ -610,8 +674,8 @@ const flushBuffer = (
   if (buf.matchTable) {
     const parsed = parseMatchTable(buf.matchTable, collected, idPrefix);
     if (parsed) {
-      matchLeft = parsed.left;
-      matchOptions = parsed.right.map((r, i) => ({ id: i, text: r.text }));
+      matchLeft = parsed.left.map((m) => ({ ...m, text: toStorage(m.text, "option") }));
+      matchOptions = parsed.right.map((r, i) => ({ id: i, text: toStorage(r.text, "option") }));
       isMatch = true;
     }
   }
@@ -619,17 +683,20 @@ const flushBuffer = (
   // 3) MCQ options (only if not a match question)
   let options: { id: number; text: string }[] = matchOptions ?? [];
   if (!isMatch && buf.options.length > 0) {
+    if (buf.options.length > 4) {
+      warnings.push(`Q${number}: ${buf.options.length} options found — only the first 4 are kept.`);
+    }
     options = buf.options.slice(0, 4).map((o, i) => {
       const slot = KEY_TO_SLOT[o.key] ?? "stem";
       const html = extractImages(o.html, slot, collected, idPrefix);
-      return { id: i, text: stripTags(html) ? html : html /* keep html for image-only opts */ };
+      return { id: i, text: toStorage(html, "option") };
     });
   }
 
   // 4) Solution
   const rawSolHtml = buf.solution.join("<br/>");
-  const solutionHtml = extractImages(rawSolHtml, "solution", collected, idPrefix);
-  const solutionText = stripTags(solutionHtml);
+  const solutionHtml = toStorage(extractImages(rawSolHtml, "solution", collected, idPrefix), "solution");
+  const solutionText = storageToPlain(solutionHtml);
 
   // 5) Answer → type
   let type: ParsedQuestionType = "mcq-single";
@@ -689,10 +756,7 @@ const flushBuffer = (
   }
 
   // Build the option text without the prefix marker for MCQ
-  const cleanOptionText = options.map((o) => {
-    // Strip wrapping <p> wrapper since DB stores inline text
-    return o.text.replace(/^\s*<p[^>]*>/i, "").replace(/<\/p>\s*$/i, "").trim();
-  });
+  const cleanOptionText = options.map((o) => o.text.trim());
 
   out.push({
     number,
@@ -705,6 +769,9 @@ const flushBuffer = (
     solutionHtml: solutionHtml || undefined,
     solutionText: solutionText || undefined,
     topic: buf.topic ?? undefined,
+    subtopic: buf.subtopic ?? undefined,
+    difficulty: buf.difficulty ?? undefined,
+    sourceHtml: buf.src.join(""),
     images: collected,
     correctAnswer,
     correctRaw: buf.answer,
@@ -715,16 +782,20 @@ const flushBuffer = (
 // Public API
 // ---------------------------------------------------------------------------
 
-/** Convert a .docx file to mammoth HTML (data-URL images). Client-only path. */
-export const docxFileToHtml = async (
-  file: File,
+/** Convert .docx bytes to mammoth HTML (data-URL images). */
+export const docxBufferToHtml = async (
+  rawBuffer: ArrayBuffer,
 ): Promise<{ html: string; warnings: string[] }> => {
   const warnings: string[] = [];
-  const rawBuffer = await file.arrayBuffer();
-  const buffer = await preprocessDocxBuffer(rawBuffer);
+  const buffer = await preprocessDocxBuffer(rawBuffer, warnings);
 
+  // Browsers use mammoth's `arrayBuffer` input; its Node build (unit tests) wants `buffer`.
+  const input = {
+    arrayBuffer: buffer,
+    ...(typeof Buffer !== "undefined" ? { buffer: Buffer.from(buffer) } : {}),
+  } as unknown as { arrayBuffer: ArrayBuffer };
   const result = await mammoth.convertToHtml(
-    { arrayBuffer: buffer },
+    input,
     {
       styleMap: [
         "p[style-name='Q-Number'] => p.q-number",
@@ -733,6 +804,8 @@ export const docxFileToHtml = async (
         "p[style-name='Q-Answer'] => p.q-answer",
         "p[style-name='Q-Solution'] => p.q-solution",
         "p[style-name='Q-Topic']  => p.q-topic",
+        "u => u",
+        "strike => s",
       ],
       convertImage: mammoth.images.imgElement((image) =>
         image.read("base64").then((data) => ({
@@ -750,6 +823,11 @@ export const docxFileToHtml = async (
   return { html: result.value, warnings };
 };
 
+/** Convert a .docx file to mammoth HTML (data-URL images). Client-only path. */
+export const docxFileToHtml = async (
+  file: File,
+): Promise<{ html: string; warnings: string[] }> => docxBufferToHtml(await file.arrayBuffer());
+
 /** State-machine parser: takes mammoth-style HTML and emits questions. */
 export const parseDocxQuestionsFromHtml = (
   html: string,
@@ -757,6 +835,8 @@ export const parseDocxQuestionsFromHtml = (
 ): ParseResult => {
   const warnings: string[] = [...seedWarnings];
   const parser = new DOMParser();
+  // Word's Symbol font keeps Greek letters / math signs in the private-use area.
+  html = mapSymbolFont(html);
   const doc = parser.parseFromString(`<div id="root">${html}</div>`, "text/html");
   const root = doc.getElementById("root")!;
 
@@ -768,6 +848,8 @@ export const parseDocxQuestionsFromHtml = (
   let seenFirstNumber = false;
   let pendingTopic: string | null = null;
   let pendingType: ParsedQuestionType | null = null;
+  let pendingSubtopic: string | null = null;
+  let pendingDifficulty: "easy" | "medium" | "hard" | null = null;
   let currentSection: ParsedQuestionType | null = null;
   let currentTrueFalse = false;
   let currentIsMatchSection = false;
@@ -822,7 +904,7 @@ export const parseDocxQuestionsFromHtml = (
   };
 
   const isOptionLine = (text: string) =>
-    /^\s*\(\s*[A-D1-4]\s*\)\s+\S/.test(text);
+    /^\s*\(\s*[A-D1-4]\s*\)\s*\S/.test(text);
 
   const looksLikeNumberOnly = (text: string) =>
     /^\s*(?:q\s*\.?\s*)?\d{1,3}\s*[.)]?\s*$/i.test(text.trim()) && /\d/.test(text);
@@ -854,6 +936,14 @@ export const parseDocxQuestionsFromHtml = (
       buf.forcedType = pendingType;
       pendingType = null;
     }
+    if (pendingSubtopic) {
+      buf.subtopic = pendingSubtopic;
+      pendingSubtopic = null;
+    }
+    if (pendingDifficulty) {
+      buf.difficulty = pendingDifficulty;
+      pendingDifficulty = null;
+    }
   };
 
   for (let i = 0; i < blocks.length; i++) {
@@ -873,6 +963,7 @@ export const parseDocxQuestionsFromHtml = (
         headerCells[1].includes("column b");
       if (hasExplicitHeader || currentIsMatchSection) {
         buf.matchTable = b.el;
+        if (buf.number != null) buf.src.push(b.el.outerHTML);
       }
       continue;
     }
@@ -921,6 +1012,20 @@ export const parseDocxQuestionsFromHtml = (
       continue;
     }
 
+    // Subtopic: / Difficulty: lines (same carry-forward behaviour as Topic:)
+    const subtopicTag = extractSubtopic(text);
+    if (subtopicTag) {
+      if (buf.number == null) buf.subtopic = subtopicTag;
+      else pendingSubtopic = subtopicTag;
+      continue;
+    }
+    const difficultyTag = extractDifficulty(text);
+    if (difficultyTag) {
+      if (buf.number == null) buf.difficulty = difficultyTag;
+      else pendingDifficulty = difficultyTag;
+      continue;
+    }
+
     // Type tag (Type: SCQ | MCQ | Integer | Numerical | Decimal | Match)
     const typeTag = tryType(text);
     if (typeTag) {
@@ -933,8 +1038,20 @@ export const parseDocxQuestionsFromHtml = (
     }
 
     // Question number marker
-    const isNumberLine = style === "q-number" || looksLikeNumberOnly(text) ||
-      (startsNewQuestionAtAny(text) && !isOptionLine(text));
+    // Inside a solution, a plain "2." / "3)" line is almost always a solution step,
+    // not question 2 — only accept it when it is the next number in sequence.
+    const looksLikeSolutionStep =
+      !/^\s*q\s*\.?\s*\d/i.test(text) &&
+      buf.number != null &&
+      buf.solution.length > 0 &&
+      (() => {
+        const n = parseInt((text.match(/^\s*(\d{1,3})/) ?? [])[1] ?? "", 10);
+        return Number.isFinite(n) && n !== buf.number! + 1 && n !== 1;
+      })();
+    const isNumberLine =
+      style === "q-number" ||
+      (!looksLikeSolutionStep &&
+        (looksLikeNumberOnly(text) || (startsNewQuestionAtAny(text) && !isOptionLine(text))));
     if (isNumberLine) {
       // Once we hit the first Q.N inside a paragraph section, freeze the passage.
       if (collectingPassage) collectingPassage = false;
@@ -952,6 +1069,15 @@ export const parseDocxQuestionsFromHtml = (
         buf.forcedType = pendingType;
         pendingType = null;
       }
+      if (pendingSubtopic) {
+        buf.subtopic = pendingSubtopic;
+        pendingSubtopic = null;
+      }
+      if (pendingDifficulty) {
+        buf.difficulty = pendingDifficulty;
+        pendingDifficulty = null;
+      }
+      buf.src.push(`<p>${html}</p>`);
       const m = text.match(NUM_RE);
       if (m) {
         buf.number = parseInt(m[1], 10);
@@ -1002,12 +1128,14 @@ export const parseDocxQuestionsFromHtml = (
     if (style === "q-answer" || tryAnswer(text)) {
       const ans = tryAnswer(text) ?? text.replace(/^q-?answer\s*[:\-–]?\s*/i, "");
       buf.answer = ans.trim();
+      buf.src.push(`<p>${html}</p>`);
       continue;
     }
 
     // Solution paragraph — accepts "Solution:" or "Sol." / "Sol:" prefix
     const solBody = trySolution(text);
     if (style === "q-solution" || solBody != null) {
+      buf.src.push(`<p>${html}</p>`);
       if (solBody != null) {
         const tmp = document.createElement("div");
         tmp.innerHTML = html;
@@ -1038,23 +1166,32 @@ export const parseDocxQuestionsFromHtml = (
     if (buf.answer) {
       if (buf.solution.length > 0 || /<img\b/i.test(html)) {
         buf.solution.push(html);
+        buf.src.push(`<p>${html}</p>`);
       }
       continue;
     }
 
     // Option line
     if (style === "q-option" || isOptionLine(text)) {
-      const stripped = stripOptionPrefix(html);
-      if (stripped) {
-        buf.options.push({ key: stripped.key, html: stripped.html });
-      } else {
-        buf.options.push({ key: String.fromCharCode(65 + buf.options.length), html });
+      buf.src.push(`<p>${html}</p>`);
+      // "(1) a  (2) b  (3) c  (4) d" on ONE line → four options.
+      const nb = blocks[i + 1];
+      const nextKey = nb && nb.kind === "p" ? nb.text.match(/^\s*\(\s*([A-Da-d1-4])\s*\)/)?.[1] : undefined;
+      const pieces = splitInlineOptions(html, nextKey);
+      for (const piece of pieces ?? [html]) {
+        const stripped = stripOptionPrefix(piece);
+        if (stripped) {
+          buf.options.push({ key: stripped.key, html: stripped.html });
+        } else {
+          buf.options.push({ key: String.fromCharCode(65 + buf.options.length), html: piece });
+        }
       }
       continue;
     }
 
     // Default: stem content (only before answer / between number and options)
     buf.stem.push(html);
+    buf.src.push(`<p>${html}</p>`);
   }
 
   // Flush final question

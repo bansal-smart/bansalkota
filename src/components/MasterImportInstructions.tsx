@@ -59,6 +59,8 @@ const MasterImportInstructions = ({ open, onClose }: Props) => {
             <h3 className="font-bold">Block layout (one per question)</h3>
             <pre className="rounded-lg border border-border bg-muted/40 p-3 text-[11px] leading-5 text-foreground overflow-x-auto">
 {`Topic: Kinematics            (optional — carries to next questions)
+Subtopic: Projectile motion  (optional — carries on)
+Difficulty: Hard             (optional — Easy | Medium | Hard)
 Type:  SCQ                   (SCQ | MCQ | Integer | Numerical | Match)
 
 1. Question stem text. Equations: $x^2$ inline or $$\\frac{a}{b}$$ display.
@@ -73,7 +75,8 @@ Answer: B
 Solution: Optional explanation (supports LaTeX and images).`}
             </pre>
             <p className="text-[11px] text-muted-foreground">Separate each question with a blank line. Re-number from <Code>1.</Code> if you like — the importer uses your numbers verbatim.</p>
-            <p className="text-[11px] text-muted-foreground">Class, Stream and Test Type aren't written in the .docx — pick them once for the whole file from the dropdowns in the import dialog, since one uploaded paper is almost always a single class/stream/test type.</p>
+            <p className="text-[11px] text-muted-foreground">Subject, Class, Stream, Topic, Subtopic and Difficulty are chosen <b>before</b> you upload, in the import dialog, and apply to every question. A <Code>Topic:</Code>, <Code>Subtopic:</Code> or <Code>Difficulty:</Code> line in the file overrides them for the questions that follow.</p>
+            <p className="text-[11px] text-muted-foreground">Option labels follow the Stream: <b>NEET → 1 2 3 4</b>, <b>JEE → A B C D</b>. Write your options as (1)–(4) or (A)–(D) — either works. Bold, italic, underline, subscripts and superscripts in Word are kept. After upload you can compare each question with your Word text and edit it before importing.</p>
           </section>
 
           {/* Answer table */}
