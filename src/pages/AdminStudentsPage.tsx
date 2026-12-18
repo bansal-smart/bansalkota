@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState, useCallback } from "react";
 import { Search, Download, X, ChevronLeft, ChevronRight, Loader2, Trash2, Save, Mail, GraduationCap, UserPlus, Upload, KeyRound, Copy, Check } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
+import { extractEdgeFunctionError } from "@/lib/edgeFunctionError";
+import { checkRollAvailable, exampleRoll, normalizeRoll, validateRollShape } from "@/lib/rollNumber";
 import { useAuth } from "@/context/AuthContext";
 import { useCenterAdmin } from "@/hooks/useCenterAdmin";
 import { scopeQueryToCentre } from "@/lib/centreScope";
@@ -41,7 +43,7 @@ type StudentRow = {
   cbt_password_set_at?: string | null;
 };
 
-type CentreLite = { id: string; city: string; area: string | null; slug: string };
+type CentreLite = { id: string; city: string; area: string | null; slug: string; is_hq?: boolean; roll_prefix?: string | null };
 type BatchLite = { id: string; name: string; code: string | null; centre_id: string | null; visibility: BatchVisibility };
 type CourseLite = { id: string; name: string };
 
@@ -278,6 +280,8 @@ const AdminStudentsPage = () => {
     dob: "", target_exam: "", class_level: "", batch_id: "", centre: "",
   };
   const [addForm, setAddForm] = useState<Record<string, string>>(emptyAdd);
+  // Live roll-number feedback in the Add Student form.
+  const [rollCheck, setRollCheck] = useState<{ state: "idle" | "checking" | "ok" | "bad"; message?: string }>({ state: "idle" });
   const [addErrors, setAddErrors] = useState<Record<string, string>>({});
   const [addCourseIds, setAddCourseIds] = useState<string[]>([]);
   const [editCourseIds, setEditCourseIds] = useState<string[]>([]);
@@ -441,10 +445,26 @@ const AdminStudentsPage = () => {
   };
 
 
+  const addCentre = centres.find((c) =>
+    isCenterAdmin ? c.id === primaryCenterId : centreLabel(c) === addForm.centre,
+  ) ?? null;
+
+  const verifyAddRoll = async () => {
+    const roll = normalizeRoll(addForm.roll_number);
+    if (!roll) return setRollCheck({ state: "idle" });
+    const shapeErr = validateRollShape(roll, addCentre?.is_hq ? null : (addCentre?.roll_prefix ?? null));
+    if (shapeErr) return setRollCheck({ state: "bad", message: shapeErr });
+    setRollCheck({ state: "checking" });
+    const res = await checkRollAvailable(roll, addCentre?.id ?? null);
+    setRollCheck(res.ok ? { state: "ok", message: "Roll number is available" } : { state: "bad", message: res.message });
+  };
+
   const submitAddStudent = async () => {
     const finalCentre = (isCenterAdmin && primaryCenter) ? centreLabel(primaryCenter) : addForm.centre;
+    // A franchise centre with a roll prefix auto-assigns when the roll is left blank.
+    const rollOptional = !!addCentre && !addCentre.is_hq && !!addCentre.roll_prefix;
     const required: Array<[string, string, string]> = [
-      ["roll_number", "Roll No", addForm.roll_number],
+      ...(rollOptional ? [] : [["roll_number", "Roll No", addForm.roll_number] as [string, string, string]]),
       ["full_name", "Student Name", addForm.full_name],
       ["father_name", "Father's Name", addForm.father_name],
       ["dob", "DOB", addForm.dob],
@@ -457,12 +477,18 @@ const AdminStudentsPage = () => {
       setAddErrors(nextErrors);
       return toast.error("Complete the required student details");
     }
+    const shapeErr = validateRollShape(addForm.roll_number, addCentre?.is_hq ? null : (addCentre?.roll_prefix ?? null));
+    if (shapeErr) {
+      setAddErrors({ roll_number: shapeErr });
+      return toast.error("Invalid roll number", { description: shapeErr });
+    }
     setAddErrors({});
     setAddSaving(true);
     try {
       const row: Record<string, string | string[] | null> = {};
       Object.entries(addForm).forEach(([k, v]) => { row[k] = v.trim() === "" ? null : v.trim(); });
       row.centre = finalCentre;
+      row.roll_number = normalizeRoll(addForm.roll_number);
       if (addCourseIds.length) row.course_ids = addCourseIds;
       const { data: { session } } = await supabase.auth.getSession();
       const headers: Record<string, string> = session?.access_token
@@ -481,6 +507,7 @@ const AdminStudentsPage = () => {
       setAddOpen(false);
       setAddForm(emptyAdd);
       setAddErrors({});
+      setRollCheck({ state: "idle" });
       setAddCourseIds([]);
       load();
     } catch (e: unknown) {
@@ -505,7 +532,7 @@ const AdminStudentsPage = () => {
     const scopeCentreId = isCenterAdmin ? primaryCenterId : null;
     (async () => {
       const [{ data: cs }, { data: bs }, { data: crs }] = await Promise.all([
-        supabase.from("centres").select("id, city, area, slug").order("city"),
+        supabase.from("centres").select("id, city, area, slug, is_hq, roll_prefix").order("city"),
         // Visibility (global / centre_specific / disabled) replaces the old
         // centre_id-only OR-filter — see batchVisibility.ts.
         supabase.from("course_batches").select("id, name, code, centre_id, visibility").order("name"),
@@ -657,8 +684,8 @@ const AdminStudentsPage = () => {
       payload.course_ids = editCourseIds;
       // Full membership set; manage-student derives the primary batch_id.
       payload.batch_ids = editBatchIds;
-      const { error } = await supabase.functions.invoke("manage-student", { body: payload });
-      if (error) throw error;
+      const { data: updData, error } = await supabase.functions.invoke("manage-student", { body: payload });
+      if (error) throw new Error(await extractEdgeFunctionError(error, updData, "Update failed"));
       toast.success("Student updated");
       setDrawer(null);
       load();
@@ -921,7 +948,7 @@ const AdminStudentsPage = () => {
             </div>
             <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
               {([
-                { k: "roll_number", l: "Roll No *", ph: "1001", type: "text" },
+                { k: "roll_number", l: addCentre && !addCentre.is_hq && addCentre.roll_prefix ? "Roll No (blank = auto)" : "Roll No *", ph: addCentre && !addCentre.is_hq && addCentre.roll_prefix ? `e.g. ${exampleRoll(addCentre.roll_prefix)}` : "1001", type: "text" },
                 { k: "full_name", l: "Student Name *", ph: "Aviral Singh", type: "text" },
                 { k: "father_name", l: "Father's Name *", ph: "Ashok Kumar Singh", type: "text" },
                 { k: "phone", l: "Contact No.", ph: "7857852344", type: "text" },
@@ -955,10 +982,19 @@ const AdminStudentsPage = () => {
                     <input
                       type={f.type}
                       value={addForm[f.k] ?? ""}
-                      onChange={(e) => setAddForm((s) => ({ ...s, [f.k]: e.target.value }))}
+                      onChange={(e) => {
+                        setAddForm((s) => ({ ...s, [f.k]: e.target.value }));
+                        if (f.k === "roll_number") setRollCheck({ state: "idle" });
+                      }}
+                      onBlur={f.k === "roll_number" ? verifyAddRoll : undefined}
                       placeholder={f.ph}
-                      className={`w-full rounded-lg border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-primary ${addErrors[f.k] ? "border-destructive" : "border-border"}`}
+                      className={`w-full rounded-lg border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-primary ${addErrors[f.k] || (f.k === "roll_number" && rollCheck.state === "bad") ? "border-destructive" : "border-border"}`}
                     />
+                  )}
+                  {f.k === "roll_number" && rollCheck.state !== "idle" && (
+                    <span className={`block text-[11px] ${rollCheck.state === "bad" ? "text-destructive" : "text-muted-foreground"}`}>
+                      {rollCheck.state === "checking" ? "Checking…" : rollCheck.message}
+                    </span>
                   )}
                   {addErrors[f.k] && <span className="block text-[11px] text-destructive">{addErrors[f.k]}</span>}
                 </label>
@@ -1254,7 +1290,10 @@ const AdminStudentsPage = () => {
                       value={(edit[f.k] as string | undefined) ?? ""}
                       onChange={(e) => setEdit((s) => ({ ...s, [f.k]: e.target.value }))}
                       placeholder={f.ph}
-                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-primary"
+                      // An assigned roll is the student's identity; only a super admin may change it.
+                      disabled={f.k === "roll_number" && isCenterAdmin && !!drawer?.roll_number}
+                      title={f.k === "roll_number" && isCenterAdmin && drawer?.roll_number ? "Only a super admin can change an assigned roll number" : undefined}
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-primary disabled:opacity-60 disabled:cursor-not-allowed"
                     />
                   )}
                 </label>

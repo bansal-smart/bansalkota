@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
+import { checkRoll, friendlyRollError, isRollTakenError, normalizeRoll } from "../_shared/roll.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -57,13 +58,21 @@ Deno.serve(async (req) => {
 
     const full_name = String(body?.full_name ?? "").trim();
     const phone = body?.phone ? String(body.phone).trim() : null;
-    let roll_number = body?.roll_number ? String(body.roll_number).trim() : null;
+    // Canonical form (no spaces, upper-case) so "kolh0001 " and "KOLH0001" are one roll.
+    let roll_number = normalizeRoll(body?.roll_number);
+    let rollAutoAssigned = false;
 
     // Auto-assign a roll number for franchise centres when none is provided.
     // HQ (Kota) keeps manual rolls (assign_roll_number returns NULL for HQ).
     if (!roll_number) {
-      const { data: gen } = await admin.rpc("assign_roll_number", { _centre_id: centre_id });
-      if (gen) roll_number = gen as string;
+      const { data: gen, error: genErr } = await admin.rpc("assign_roll_number", { _centre_id: centre_id });
+      // Running out of serials is a hard stop; a centre that simply has no roll
+      // prefix yet keeps the old behaviour (student identified by phone).
+      if (genErr && /capacity/i.test(genErr.message)) return json(409, { error: genErr.message });
+      if (gen) {
+        roll_number = gen as string;
+        rollAutoAssigned = true;
+      }
     }
     const class_level = body?.class_level ? String(body.class_level).trim() : null;
     const target_exam = body?.target_exam ? String(body.target_exam).trim() : null;
@@ -99,9 +108,29 @@ Deno.serve(async (req) => {
       password = `Bansal@${Math.random().toString(36).slice(2, 10)}`;
     }
 
-    // Find or create auth user
+    // Look up (do not create yet) the auth user, so validation failures never
+    // leave an orphaned account / student role behind.
     const { data: userList } = await admin.auth.admin.listUsers({ perPage: 1000 });
     let target = userList?.users.find((u) => u.email?.toLowerCase() === email) ?? null;
+
+    if (target) {
+      // Block if target is admin/teacher
+      const { data: existingRoles } = await admin
+        .from("user_roles")
+        .select("role")
+        .eq("user_id", target.id);
+      const roleSet = new Set((existingRoles ?? []).map((r: any) => r.role));
+      if (roleSet.has("admin") || roleSet.has("super_admin") || roleSet.has("teacher")) {
+        return json(400, { error: "This email belongs to a staff/admin account" });
+      }
+    }
+
+    // Roll number rules (format for this centre, reserved ranges, global
+    // uniqueness across ALL centres). Checked before any write.
+    if (roll_number) {
+      const check = await checkRoll(admin, roll_number, centre_id, target?.id ?? null);
+      if (!check.ok) return json(check.code === "taken" ? 409 : 400, { error: check.message });
+    }
 
     if (!target) {
       const { data: created, error: createErr } = await admin.auth.admin.createUser({
@@ -114,31 +143,12 @@ Deno.serve(async (req) => {
       target = created.user!;
     }
 
-    // Block if target is admin/teacher
-    const { data: existingRoles } = await admin
+    const { data: roleRows } = await admin
       .from("user_roles")
       .select("role")
       .eq("user_id", target.id);
-    const roleSet = new Set((existingRoles ?? []).map((r: any) => r.role));
-    if (roleSet.has("admin") || roleSet.has("super_admin") || roleSet.has("teacher")) {
-      return json(400, { error: "This email belongs to a staff/admin account" });
-    }
-
-    // Ensure student role
-    if (!roleSet.has("student")) {
+    if (!(roleRows ?? []).some((r: any) => r.role === "student")) {
       await admin.from("user_roles").insert({ user_id: target.id, role: "student" });
-    }
-
-    // Check roll_number conflict
-    if (roll_number) {
-      const { data: existingRoll } = await admin
-        .from("profiles")
-        .select("user_id")
-        .eq("roll_number", roll_number)
-        .maybeSingle();
-      if (existingRoll && (existingRoll as any).user_id !== target.id) {
-        return json(400, { error: `Roll number ${roll_number} is already used by another student` });
-      }
     }
 
     const profilePatch: Record<string, any> = {
@@ -158,10 +168,27 @@ Deno.serve(async (req) => {
       is_bansal_offline_student: true,
     };
 
-    const { error: pErr } = await admin
-      .from("profiles")
-      .upsert(profilePatch, { onConflict: "user_id" });
-    if (pErr) throw pErr;
+    // The DB trigger is the final arbiter. If an AUTO-assigned roll loses a race
+    // (someone typed that exact roll a moment ago), take the next free one.
+    let pErr: { code?: string; message?: string; hint?: string } | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { error } = await admin.from("profiles").upsert(profilePatch, { onConflict: "user_id" });
+      pErr = error;
+      if (!error) break;
+      if (rollAutoAssigned && isRollTakenError(error) && attempt < 3) {
+        const { data: next } = await admin.rpc("assign_roll_number", { _centre_id: centre_id });
+        if (!next) break;
+        profilePatch.roll_number = next as string;
+        roll_number = next as string;
+        continue;
+      }
+      break;
+    }
+    if (pErr) {
+      const friendly = friendlyRollError(pErr);
+      if (friendly) return json(409, { error: friendly });
+      throw pErr;
+    }
 
     return json(200, {
       success: true,

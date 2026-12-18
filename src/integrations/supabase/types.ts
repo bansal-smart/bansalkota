@@ -881,6 +881,7 @@ export type Database = {
           is_suspended: boolean
           phone: string
           region: string
+          roll_prefix: string | null
           roll_seq: number
           selections_count: string | null
           selections_note: string | null
@@ -917,6 +918,7 @@ export type Database = {
           is_suspended?: boolean
           phone?: string
           region?: string
+          roll_prefix?: string | null
           roll_seq?: number
           selections_count?: string | null
           selections_note?: string | null
@@ -953,6 +955,7 @@ export type Database = {
           is_suspended?: boolean
           phone?: string
           region?: string
+          roll_prefix?: string | null
           roll_seq?: number
           selections_count?: string | null
           selections_note?: string | null
@@ -5899,6 +5902,10 @@ export type Database = {
         Returns: Json
       }
       assign_roll_number: { Args: { _centre_id: string }; Returns: string }
+      check_roll_number: {
+        Args: { _roll: string; _centre_id?: string | null; _exclude_user?: string | null }
+        Returns: Json
+      }
       can_reattempt_test: {
         Args: { _test_id: string; _user_id: string }
         Returns: boolean

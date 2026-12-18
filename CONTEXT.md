@@ -113,12 +113,24 @@ strip an additional batch. The Students edit modal saves the full set through
 still selected, otherwise prefers a non-test-series batch). Centre scoping of
 centreless students still reads the primary batch client-side.
 
-**Roll number (resolved):** franchise centres auto-assign a roll on student creation,
-format `{CITY_CODE}{CENTRE_CODE}{SEQ}` — e.g. `BLR010001` = Bengaluru, centre `01`,
-student `0001`. City code is shared by all centres in a city; centre code is unique
-within the city; sequence is per-centre. **Kota HQ is exempt** — it keeps manual /
-CSV-provided roll numbers (existing data untouched, new Kota students still manual).
-The per-centre code is shown in the super-admin centres table.
+**Roll number (resolved):** one roll can never belong to two students, and a franchise
+centre can only issue rolls from its own range. PAN-India format
+`[centre roll_prefix: 3 digits][academic year: 2 digits][serial 001-999]`, e.g.
+`16026001` = centre 160, 2026-27 session, student 001 (session rolls over in April, IST).
+Set `centres.roll_prefix` (unique, 3 digits) in the super-admin centres form; centres
+without one fall back to the legacy `{CITY_CODE}{CENTRE_CODE}{SEQ4}` (e.g. `BLR010001`).
+**Kota HQ is exempt** — manual / CSV rolls, free-form. Rules live in the DATABASE
+(`validate_roll_number()` + trigger `trg_profiles_enforce_roll_number`), so no path can
+bypass them (super admin, centre admin, bulk import, service role): rolls are
+canonicalised (whitespace stripped, upper-cased); canonical rolls are unique across
+ALL centres; a prefixed centre may only write `<its prefix><YY><001-999>`; any 8-digit
+roll whose first 3 digits are a centre's prefix is reserved for that centre. Rules fire
+only when a roll is inserted/changed, so legacy rolls stay editable. Auto-assign
+(`assign_roll_number`) uses per-(centre, year) counters, skips taken rolls, and errors
+at serial 999. Centre staff may set a missing roll but only a platform admin may change
+an assigned one (`manage-student`). Edge functions share `_shared/roll.ts`; UI uses
+`src/lib/rollNumber.ts` + RPC `check_roll_number`. Audit legacy data with
+`scripts/roll-number-audit.sql`.
 
 **Course validity (resolved):** a course has a fixed **`end_date`**; every enrollment
 loses access after that date (same expiry for all buyers). Set while creating/editing

@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
+import { checkRoll, friendlyRollError, normalizeRoll } from "../_shared/roll.ts";
 import { withAuthRetry } from "../_shared/retry.ts";
 
 const cors = {
@@ -124,6 +125,33 @@ Deno.serve(async (req) => {
         }
       }
 
+      // Roll number: canonicalise, then enforce ownership + uniqueness rules.
+      if (update.roll_number !== undefined) {
+        const { data: cur } = await admin
+          .from("profiles")
+          .select("roll_number, centre_id")
+          .eq("user_id", user_id)
+          .maybeSingle();
+        const curRoll = normalizeRoll(cur?.roll_number);
+        const newRoll = normalizeRoll(update.roll_number);
+        if (newRoll === curRoll) {
+          // Not a change (e.g. the edit modal re-sends the roll): leave the
+          // stored value alone so legacy rolls stay editable.
+          delete update.roll_number;
+        } else {
+          // An assigned roll is an identity (CBT login, result sheets). Centre
+          // staff may set a missing one, but only a platform admin may change
+          // or clear an existing one.
+          if (!isPlatformAdmin && curRoll) {
+            return json(403, { error: "Only a super admin can change an assigned roll number" });
+          }
+          const effectiveCentre = (update.centre_id !== undefined ? String(update.centre_id || "") : (cur?.centre_id as string | null)) || null;
+          const check = await checkRoll(admin, newRoll, effectiveCentre, user_id);
+          if (!check.ok) return json(check.code === "taken" ? 409 : 400, { error: check.message });
+          update.roll_number = check.roll;
+        }
+      }
+
       // Multi-batch membership (student_batches). profiles.batch_id is kept as
       // the deprecated "primary" batch: keep the current primary while it's
       // still selected, otherwise prefer a classroom batch over a
@@ -180,7 +208,11 @@ Deno.serve(async (req) => {
         const { error: pErr } = await admin
           .from("profiles")
           .upsert(update, { onConflict: "user_id" });
-        if (pErr) throw pErr;
+        if (pErr) {
+          const friendly = friendlyRollError(pErr);
+          if (friendly) return json(409, { error: friendly });
+          throw pErr;
+        }
       }
 
       // Sync batch memberships if provided. Runs after the profile write: the

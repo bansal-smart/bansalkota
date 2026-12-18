@@ -5,6 +5,7 @@
 // Supports dry_run (validates without writing). Returns per-row results.
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
+import { checkRoll, friendlyRollError, isRollTakenError, normalizeRoll } from "../_shared/roll.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -258,8 +259,16 @@ Deno.serve(async (req) => {
         batchCourseById.set(b.id, b.course_id ?? null);
         batchCentreById.set(b.id, b.centre_id ?? null);
       });
+      // Look up by canonical roll AND the raw/lower-case spellings, so legacy rows
+      // stored as "kolh0001" are still found when the file says "KOLH0001".
       const rolls = Array.from(
-        new Set(rows.map((r) => trimOrNull(r.roll_number ?? r.roll_no)).filter((x): x is string => !!x)),
+        new Set(
+          rows.flatMap((r) => {
+            const raw = trimOrNull(r.roll_number ?? r.roll_no);
+            const canon = normalizeRoll(raw);
+            return [raw, canon, canon?.toLowerCase()].filter((x): x is string => !!x);
+          }),
+        ),
       );
       const phones = Array.from(
         new Set(rows.map((r) => trimOrNull(r.phone ?? r.contact_no)).filter((x): x is string => !!x)),
@@ -268,9 +277,12 @@ Deno.serve(async (req) => {
       const profilesByPhone = new Map<string, any[]>();
       if (rolls.length) {
         for (const p of await fetchProfilesByColumn(admin, "roll_number", rolls)) {
-          if (p.roll_number) profileByRoll.set(String(p.roll_number), p);
+          const k = normalizeRoll(p.roll_number);
+          if (k) profileByRoll.set(k, p);
         }
       }
+      // Roll numbers seen earlier in THIS file (same roll twice = two students colliding).
+      const seenRolls = new Map<string, number>();
       if (phones.length) {
         for (const p of await fetchProfilesByColumn(admin, "phone", phones)) {
           const k = String(p.phone ?? "");
@@ -282,7 +294,8 @@ Deno.serve(async (req) => {
       }
 
       const rememberProfile = (p: { id: string; user_id: string; centre_id: string | null; roll_number?: string | null; phone?: string | null }) => {
-        if (p.roll_number) profileByRoll.set(String(p.roll_number), p);
+        const rk = normalizeRoll(p.roll_number);
+        if (rk) profileByRoll.set(rk, p);
         if (p.phone) {
           const arr = profilesByPhone.get(String(p.phone)) ?? [];
           if (!arr.some((x) => x.id === p.id)) arr.push(p);
@@ -365,9 +378,16 @@ Deno.serve(async (req) => {
         const r = rows[i];
         try {
           const phone = trimOrNull(r.phone ?? r.contact_no);
-          const roll = trimOrNull(r.roll_number ?? r.roll_no);
+          const roll = normalizeRoll(r.roll_number ?? r.roll_no);
           const fullName = trimOrNull(r.full_name ?? r.student_name);
           if (!roll && !phone) throw new Error("roll_number or phone is required");
+          if (roll) {
+            const firstRow = seenRolls.get(roll);
+            if (firstRow !== undefined) {
+              throw new Error(`Duplicate roll number ${roll} in this file (also on row ${firstRow})`);
+            }
+            seenRolls.set(roll, i + 1);
+          }
 
           const validStatus = ["active", "inactive", "passed_out", "dropped"];
           const status = r.student_status
@@ -422,7 +442,7 @@ Deno.serve(async (req) => {
             // If the incoming row has an explicit roll number, and the profile found by phone
             // does NOT already carry that exact roll number (e.g. sibling sharing parent phone,
             // or a profile whose own roll hasn't been set yet), DO NOT overwrite it!
-            if (data && roll && data.roll_number !== roll) {
+            if (data && roll && normalizeRoll(data.roll_number) !== roll) {
               target = null;
             } else {
               target = data;
@@ -431,6 +451,14 @@ Deno.serve(async (req) => {
           // Centre staff (non-admin) may only update students already in their own centre.
           if (target && !isAnyAdmin && isCentreStaff && target.centre_id !== centreId) {
             throw new Error("A student with this roll number/phone already exists at a different centre");
+          }
+
+          // Roll rules against the whole database (all centres), before any write,
+          // so dry-run previews flag the same problems the real import would hit.
+          // Skipped when the row just re-states the roll its student already has.
+          if (roll && (!target || normalizeRoll(target.roll_number) !== roll)) {
+            const check = await checkRoll(admin, roll, centreId, target?.user_id ?? null);
+            if (!check.ok) throw new Error(check.message);
           }
 
           const toE164In = (p: string | null): string | null => {
@@ -445,10 +473,12 @@ Deno.serve(async (req) => {
           // (format {CITY}{CENTRE}{0001}). HQ/Kota keeps manual rolls. Existing
           // students keep their roll. Dry-run does not consume the sequence.
           let effectiveRoll = roll;
+          let rollAutoAssigned = false;
           if (!target && !effectiveRoll && isFranchise && centreId && !dryRun) {
             const { data: genRoll, error: rollErr } = await admin.rpc("assign_roll_number", { _centre_id: centreId });
             if (rollErr) throw new Error(rollErr.message);
             effectiveRoll = (genRoll as string | null) ?? null;
+            rollAutoAssigned = !!effectiveRoll;
           }
 
           const payload: Record<string, any> = {};
@@ -538,12 +568,21 @@ Deno.serve(async (req) => {
               .select("id")
               .eq("user_id", newUid)
               .maybeSingle();
-            if (existingProfile) {
-              const { error } = await admin.from("profiles").update(payload).eq("id", (existingProfile as any).id);
-              if (error) throw error;
-            } else {
-              const { error } = await admin.from("profiles").insert({ user_id: newUid, ...payload });
-              if (error) throw error;
+            // An auto-assigned roll can lose a race against someone typing that exact
+            // roll; the DB trigger rejects it, so just take the next free serial.
+            for (let attempt = 0; ; attempt++) {
+              const { error } = existingProfile
+                ? await admin.from("profiles").update(payload).eq("id", (existingProfile as any).id)
+                : await admin.from("profiles").insert({ user_id: newUid, ...payload });
+              if (!error) break;
+              if (rollAutoAssigned && isRollTakenError(error) && attempt < 3 && centreId) {
+                const { data: next, error: nErr } = await admin.rpc("assign_roll_number", { _centre_id: centreId });
+                if (nErr || !next) throw new Error(nErr?.message ?? "Could not assign a roll number");
+                effectiveRoll = next as string;
+                payload.roll_number = effectiveRoll;
+                continue;
+              }
+              throw error;
             }
 
             const { error: roleErr } = await admin.from("user_roles").upsert(
@@ -613,7 +652,7 @@ Deno.serve(async (req) => {
             }
           }
         } catch (e: any) {
-          results.push({ row: i + 1, ok: false, error: e.message ?? String(e) });
+          results.push({ row: i + 1, ok: false, error: friendlyRollError(e) ?? e.message ?? String(e) });
         }
       }
     } else if (kind === "centre_courses") {

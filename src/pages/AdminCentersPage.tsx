@@ -25,6 +25,7 @@ type Center = {
   is_hq: boolean;
   city_code: string | null;
   centre_code: string | null;
+  roll_prefix: string | null;
   is_suspended: boolean;
   established: number | null;
   theme: string;
@@ -69,6 +70,7 @@ const blank: Partial<Center> = {
   is_hq: false,
   city_code: "",
   centre_code: "",
+  roll_prefix: "",
   is_suspended: false,
   established: undefined as any,
   theme: "metro",
@@ -213,6 +215,13 @@ const AdminCentersPage = () => {
     if (centreCode && !/^\d{1,4}$/.test(centreCode)) {
       return toast.error("Centre code must contain one to four digits");
     }
+    const rollPrefix = (form.roll_prefix as string)?.trim() || "";
+    if (rollPrefix && !/^\d{3}$/.test(rollPrefix)) {
+      return toast.error("Roll prefix must be exactly 3 digits (e.g. 160)");
+    }
+    if (rollPrefix && form.is_hq) {
+      return toast.error("Kota HQ keeps manual roll numbers — leave the roll prefix blank");
+    }
     const slug = form.slug || slugify(`${form.city}${form.area ? "-" + form.area : ""}`);
     setSaving(true);
     const payload = {
@@ -227,6 +236,7 @@ const AdminCentersPage = () => {
       is_hq: !!form.is_hq,
       city_code: (form.city_code as string)?.trim().toUpperCase() || null,
       centre_code: centreCode || null,
+      roll_prefix: rollPrefix || null,
       established: form.established ? Number(form.established) : null,
       theme: form.theme || "metro",
       image_url: form.image_url || null,
@@ -252,7 +262,11 @@ const AdminCentersPage = () => {
       ? await supabase.from("centres").update(payload).eq("id", editingId)
       : await supabase.from("centres").insert(payload);
     setSaving(false);
-    if (error) return toast.error(error.message);
+    if (error) {
+      return toast.error(/centres_roll_prefix_uniq/.test(error.message)
+        ? "This roll prefix is already used by another centre"
+        : error.message);
+    }
     toast.success(editingId ? "Centre updated" : "Centre added");
     reset();
     load();
@@ -339,6 +353,7 @@ const AdminCentersPage = () => {
     { key: "image_url", label: "Image URL", example: "" },
     { key: "city_code", label: "City Code", example: "BLR" },
     { key: "centre_code", label: "Centre Code", example: "01" },
+    { key: "roll_prefix", label: "Roll Prefix", example: "160" },
     { key: "is_hq", label: "Is HQ", parse: parseBool, example: "false" },
     { key: "is_pinned", label: "Pin to Top", parse: parseBool, example: "false" },
     { key: "verified", label: "Verified", parse: parseBool, example: "true" },
@@ -398,6 +413,7 @@ const AdminCentersPage = () => {
           <input className="rounded-lg border border-border bg-background px-3 py-2 text-sm" placeholder="Slug (auto)" value={form.slug ?? ""} onChange={(e) => setForm({ ...form, slug: e.target.value })} />
           <input className="rounded-lg border border-border bg-background px-3 py-2 text-sm uppercase" maxLength={3} placeholder="City code (e.g. BLR)" value={form.city_code ?? ""} onChange={(e) => setForm({ ...form, city_code: e.target.value.toUpperCase() })} title="3-letter city code, shared by all centres in this city. Used for roll numbers. Leave blank for HQ." />
           <input className="rounded-lg border border-border bg-background px-3 py-2 text-sm" inputMode="numeric" pattern="[0-9]*" maxLength={4} placeholder="Centre code (e.g. 0123)" value={form.centre_code ?? ""} onChange={(e) => setForm({ ...form, centre_code: e.target.value.replace(/\D/g, "").slice(0, 4) })} title="One to four digits, unique within the city. Roll numbers become {CITY}{CENTRE}{0001}. Leave blank for HQ." />
+          <input className="rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono" inputMode="numeric" pattern="[0-9]*" maxLength={3} placeholder="Roll prefix (e.g. 160)" value={form.roll_prefix ?? ""} onChange={(e) => setForm({ ...form, roll_prefix: e.target.value.replace(/\D/g, "").slice(0, 3) })} title="3 digits, unique across all centres. New student rolls become {PREFIX}{YY}{001-999}, e.g. 16026001. Only this centre can issue rolls in this range. Leave blank for HQ." />
           <textarea className="rounded-lg border border-border bg-background px-3 py-2 text-sm md:col-span-3" rows={2} placeholder="Address" value={form.address ?? ""} onChange={(e) => setForm({ ...form, address: e.target.value })} />
           <input className="rounded-lg border border-border bg-background px-3 py-2 text-sm" placeholder="Phone" value={form.phone ?? ""} onChange={(e) => setForm({ ...form, phone: e.target.value })} />
           <input className="rounded-lg border border-border bg-background px-3 py-2 text-sm" placeholder="Email" value={form.email ?? ""} onChange={(e) => setForm({ ...form, email: e.target.value })} />
@@ -604,8 +620,10 @@ const AdminCentersPage = () => {
                     <td className="px-4 py-3">
                       {c.is_hq ? (
                         <span className="text-[11px] text-muted-foreground italic">manual</span>
+                      ) : c.roll_prefix ? (
+                        <code className="text-xs font-mono font-bold" title="Roll numbers: prefix + year + serial">{c.roll_prefix}<span className="text-muted-foreground">YY###</span></code>
                       ) : c.city_code && c.centre_code ? (
-                        <code className="text-xs font-mono font-bold">{c.city_code}{c.centre_code}</code>
+                        <code className="text-xs font-mono font-bold" title="Legacy format — set a roll prefix to use the new one">{c.city_code}{c.centre_code}</code>
                       ) : (
                         <span className="text-[11px] text-amber-600" title="Set city + centre code to enable roll numbers">— set —</span>
                       )}
