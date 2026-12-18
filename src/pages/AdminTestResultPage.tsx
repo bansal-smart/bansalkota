@@ -9,6 +9,7 @@ import bansalLogo from "@/assets/bansal-logo.webp";
 import useDebouncedValue from "@/hooks/useDebouncedValue";
 import { optionLabel, resolveOptionStyle } from "@/lib/optionLabel";
 import { examPatternLabel } from "@/lib/examPattern";
+import { MAX_COMBINED_TESTS } from "@/lib/combinedSheet";
 
 type TestRow = {
   id: string;
@@ -40,6 +41,8 @@ type ResultRow = {
   rank_num: number | null;
   status: "present" | "absent";
 };
+
+type PartnerCandidate = { id: string; title: string; slug: string; starts_at: string | null; exam_pattern: string };
 
 const safeFmt = (d: string | null | undefined, fmt = "dd/MM/yyyy") => {
   if (!d) return "—";
@@ -125,7 +128,10 @@ const AdminTestResultPage = () => {
   const [combineOpen, setCombineOpen] = useState(false);
   const [partnerQuery, setPartnerQuery] = useState("");
   const debouncedPartnerQuery = useDebouncedValue(partnerQuery, 300);
-  const [partnerCandidates, setPartnerCandidates] = useState<Array<{ id: string; title: string; slug: string; starts_at: string | null; exam_pattern: string }>>([]);
+  const [partnerCandidates, setPartnerCandidates] = useState<PartnerCandidate[]>([]);
+  // Picked partner papers, in pick order (P2, P3, …). Kept apart from the search
+  // results so a selection survives changing the search text.
+  const [selectedPartners, setSelectedPartners] = useState<PartnerCandidate[]>([]);
   const [partnerLoading, setPartnerLoading] = useState(false);
   const [sendingResultSms, setSendingResultSms] = useState(false);
   const [smsConfirmOpen, setSmsConfirmOpen] = useState(false);
@@ -262,18 +268,30 @@ const AdminTestResultPage = () => {
         .order("starts_at", { ascending: false, nullsFirst: false })
         .limit(50);
       if (debouncedPartnerQuery.trim()) q = q.ilike("title", `%${debouncedPartnerQuery.trim()}%`);
-      const { data } = await q;
-      if (!cancelled) setPartnerCandidates((data ?? []) as any);
+      const { data, error: pErr } = await q;
+      if (cancelled) return;
+      if (pErr) toast.error(`Could not load tests: ${pErr.message}`);
+      setPartnerCandidates((data ?? []) as any);
       setPartnerLoading(false);
     };
     run();
     return () => { cancelled = true; };
   }, [combineOpen, debouncedPartnerQuery, test]);
 
-  const openCombined = (partnerSlug: string) => {
-    if (!test) return;
+  const maxPartners = MAX_COMBINED_TESTS - 1;
+  const togglePartner = (p: PartnerCandidate) => {
+    setSelectedPartners((cur) => {
+      if (cur.some((c) => c.id === p.id)) return cur.filter((c) => c.id !== p.id);
+      if (cur.length >= maxPartners) return cur;
+      return [...cur, p];
+    });
+  };
+
+  const openCombined = () => {
+    if (!test || selectedPartners.length === 0) return;
+    const withValue = selectedPartners.map((p) => encodeURIComponent(p.slug)).join(",");
     setCombineOpen(false);
-    navigate(`/admin/tests/${test.slug}/combined?with=${encodeURIComponent(partnerSlug)}`);
+    navigate(`/admin/tests/${test.slug}/combined?with=${withValue}`);
   };
 
 
@@ -988,8 +1006,8 @@ const AdminTestResultPage = () => {
             Submit pending{pendingCount > 0 ? ` (${pendingCount})` : ""}
           </button>
           <button
-            onClick={() => { setPartnerQuery(""); setCombineOpen(true); }}
-            title="Combine with another test (e.g. Paper 1 + Paper 2)"
+            onClick={() => { setPartnerQuery(""); setSelectedPartners([]); setCombineOpen(true); }}
+            title="Combine with one or more tests (e.g. Paper 1 + Paper 2 + Paper 3)"
             className="rounded-lg border border-primary/40 bg-primary/5 px-3 py-1.5 text-xs font-bold text-primary hover:bg-primary/10 inline-flex items-center gap-1"
           >
             <GitMerge className="h-3.5 w-3.5" /> Combine with…
@@ -1244,8 +1262,8 @@ const AdminTestResultPage = () => {
           <div className="w-full max-w-lg rounded-2xl bg-card border border-border shadow-2xl">
             <div className="flex items-center justify-between p-4 border-b border-border">
               <div>
-                <h3 className="text-base font-bold text-foreground">Combine with another test</h3>
-                <p className="text-xs text-muted-foreground">Pick the partner paper (e.g. JEE Adv Paper 2) to see a merged ranked sheet.</p>
+                <h3 className="text-base font-bold text-foreground">Combine with other tests</h3>
+                <p className="text-xs text-muted-foreground">Tick one or more papers (up to {maxPartners}) to see a merged ranked sheet. Order of ticking = P2, P3, …</p>
               </div>
               <button onClick={() => setCombineOpen(false)} className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted">
                 <X className="h-4 w-4" />
@@ -1262,26 +1280,73 @@ const AdminTestResultPage = () => {
                   className="w-full rounded-lg border border-border bg-background pl-7 pr-2 py-1.5 text-sm"
                 />
               </div>
-              <div className="max-h-80 overflow-auto rounded-lg border border-border divide-y divide-border">
+              <div className="rounded-lg border border-border bg-muted/30 p-2 flex flex-wrap items-center gap-1.5">
+                <span className="rounded-md bg-primary px-2 py-0.5 text-[11px] font-bold text-primary-foreground" title={test?.title}>
+                  P1 · {test?.title}
+                </span>
+                {selectedPartners.map((p, i) => (
+                  <span key={p.id} className="inline-flex items-center gap-1 rounded-md border border-primary/40 bg-primary/5 px-2 py-0.5 text-[11px] font-semibold text-primary">
+                    P{i + 2} · {p.title}
+                    <button onClick={() => togglePartner(p)} aria-label={`Remove ${p.title}`} className="hover:text-destructive">
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+                {selectedPartners.length === 0 && (
+                  <span className="text-[11px] text-muted-foreground">Nothing ticked yet.</span>
+                )}
+              </div>
+              <div className="max-h-72 overflow-auto rounded-lg border border-border divide-y divide-border">
                 {partnerLoading ? (
                   <div className="p-6 text-center"><Loader2 className="h-5 w-5 animate-spin inline text-primary" /></div>
                 ) : partnerCandidates.length === 0 ? (
                   <div className="p-6 text-center text-xs text-muted-foreground">No tests found.</div>
                 ) : (
-                  partnerCandidates.map((p) => (
-                    <button
-                      key={p.id}
-                      onClick={() => openCombined(p.slug)}
-                      className="w-full text-left px-3 py-2 hover:bg-muted/50 flex items-center justify-between gap-3"
-                    >
-                      <div>
-                        <div className="text-sm font-semibold text-foreground">{p.title}</div>
-                        <div className="text-[11px] text-muted-foreground">{safeFmt(p.starts_at, "dd MMM yyyy")} · {examPatternLabel(p.exam_pattern)}</div>
-                      </div>
-                      <GitMerge className="h-4 w-4 text-primary" />
-                    </button>
-                  ))
+                  partnerCandidates.map((p) => {
+                    const checked = selectedPartners.some((c) => c.id === p.id);
+                    const disabled = !checked && selectedPartners.length >= maxPartners;
+                    return (
+                      <label
+                        key={p.id}
+                        className={`w-full px-3 py-2 flex items-center gap-3 ${disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer hover:bg-muted/50"} ${checked ? "bg-primary/5" : ""}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={disabled}
+                          onChange={() => togglePartner(p)}
+                          className="h-4 w-4 accent-primary"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="text-sm font-semibold text-foreground truncate">{p.title}</div>
+                          <div className="text-[11px] text-muted-foreground">{safeFmt(p.starts_at, "dd MMM yyyy")} · {examPatternLabel(p.exam_pattern)}</div>
+                        </div>
+                        {checked && <span className="text-[10px] font-bold text-primary">P{selectedPartners.findIndex((c) => c.id === p.id) + 2}</span>}
+                      </label>
+                    );
+                  })
                 )}
+              </div>
+              {selectedPartners.length >= maxPartners && (
+                <p className="text-[11px] text-amber-700">Maximum of {MAX_COMBINED_TESTS} papers reached.</p>
+              )}
+              {test && new Set([test.exam_pattern, ...selectedPartners.map((p) => p.exam_pattern)]).size > 1 && (
+                <p className="text-[11px] text-amber-700">
+                  Selected papers use different exam patterns. Combined ranks will use P1's pattern for subject tie-breaks.
+                </p>
+              )}
+              <div className="flex items-center justify-end gap-2">
+                <button onClick={() => setCombineOpen(false)} className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-muted">
+                  Cancel
+                </button>
+                <button
+                  onClick={openCombined}
+                  disabled={selectedPartners.length === 0}
+                  className="rounded-lg bg-primary px-3 py-1.5 text-xs font-bold text-primary-foreground hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5"
+                >
+                  <GitMerge className="h-3.5 w-3.5" />
+                  Combine {selectedPartners.length + 1} tests
+                </button>
               </div>
             </div>
           </div>

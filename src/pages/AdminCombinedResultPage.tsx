@@ -1,10 +1,27 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ArrowLeft, Download, FileSpreadsheet, Loader2, MessageSquare, User2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Download, FileSpreadsheet, Loader2, MessageSquare, User2, X } from "lucide-react";
 import { format } from "date-fns";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
-import { buildCombinedRankMap, rankText, type CombinedRank } from "@/lib/combinedRanks";
+import {
+  buildCombinedStudents,
+  buildSheetData,
+  cellSubject,
+  cellTotal,
+  collectSubjects,
+  combinedRankText,
+  computeStats,
+  exportBaseName,
+  hasAnyAttempt,
+  MIN_COMBINED_TESTS,
+  num,
+  paperLabel,
+  paperRankText,
+  parseCombinedSlugs,
+  subjectTotal,
+  type CombinedSheetRow,
+} from "@/lib/combinedSheet";
 
 type TestRow = {
   id: string;
@@ -19,20 +36,9 @@ type TestRow = {
   auto_release: boolean | null;
 };
 
-type ResultRow = {
-  user_id: string;
-  roll_number: string | null;
-  full_name: string | null;
-  batch_id: string | null;
-  batch_name: string | null;
-  batch_code: string | null;
-  subjects: Record<string, number>;
-  total_score: number | null;
-  percentage: number | null;
-  rank_label: string;
-  rank_num: number | null;
-  status: "present" | "absent";
-};
+const TEST_COLS = "id, title, slug, exam_pattern, subjects, total_marks, starts_at, ends_at, results_released_at, auto_release";
+const PAGE_SIZE = 1000; // PostgREST default max rows per request
+const MAX_PAGES = 50;
 
 const safeFmt = (d: string | null | undefined, fmt = "dd/MM/yyyy") => {
   if (!d) return "—";
@@ -45,199 +51,103 @@ const safeFmt = (d: string | null | undefined, fmt = "dd/MM/yyyy") => {
   }
 };
 
-const num = (n: any) => (n === null || n === undefined ? 0 : Number(n));
+const isReleased = (t: TestRow) => {
+  if (!t.ends_at) return true;
+  if (t.results_released_at && new Date(t.results_released_at) <= new Date()) return true;
+  if (t.auto_release && new Date(t.ends_at) <= new Date()) return true;
+  return false;
+};
 
-const subjectOrder = ["Physics", "Chemistry", "Mathematics", "Maths", "Biology"];
-const sortSubjects = (set: Set<string>) =>
-  Array.from(set).sort((a, b) => {
-    const ia = subjectOrder.indexOf(a);
-    const ib = subjectOrder.indexOf(b);
-    if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
-    return a.localeCompare(b);
-  });
-
-type Merged = {
-  key: string;
-  user_id: string;
-  roll_number: string | null;
-  full_name: string | null;
-  batch_label: string;
-  p1?: ResultRow;
-  p2?: ResultRow;
-  grandTotal: number;
-  maxMarks: number;
-  pct: number;
-  rankCombined: string;
-  rankP1: string;
-  rankP2: string;
+// The RPC returns one row per student but PostgREST still caps a response at
+// 1000 rows, so page through it. Ordering is deterministic server-side.
+const fetchCombinedRows = async (testIds: string[]): Promise<CombinedSheetRow[]> => {
+  const out: CombinedSheetRow[] = [];
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const from = page * PAGE_SIZE;
+    const { data, error } = await (supabase.rpc as any)("admin_combined_result_sheet", { _test_ids: testIds })
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(error.message);
+    const batch = (data ?? []) as CombinedSheetRow[];
+    out.push(...batch);
+    if (batch.length < PAGE_SIZE) return out;
+  }
+  throw new Error("Too many students to load in one combined sheet.");
 };
 
 const AdminCombinedResultPage = () => {
   const { slug } = useParams<{ slug: string }>();
   const [params] = useSearchParams();
-  const partnerSlug = params.get("with");
+  const withKey = params.getAll("with").join("|");
+  const { slugs, truncated } = useMemo(
+    () => parseCombinedSlugs(slug, params.getAll("with")),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [slug, withKey],
+  );
+  const slugKey = slugs.join(",");
 
-  const [test1, setTest1] = useState<TestRow | null>(null);
-  const [test2, setTest2] = useState<TestRow | null>(null);
-  const [rows1, setRows1] = useState<ResultRow[]>([]);
-  const [rows2, setRows2] = useState<ResultRow[]>([]);
-  const [rankMap, setRankMap] = useState<Map<string, CombinedRank>>(new Map());
+  const [tests, setTests] = useState<TestRow[]>([]);
+  const [rawRows, setRawRows] = useState<CombinedSheetRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [detailOverride, setDetailOverride] = useState<boolean | null>(null);
   const [smsConfirmOpen, setSmsConfirmOpen] = useState(false);
   const [sendingResultSms, setSendingResultSms] = useState(false);
+  const reqRef = useRef(0);
 
-  const load = async () => {
-    if (!slug || !partnerSlug) {
-      setError("Missing test or partner.");
-      setLoading(false);
-      return;
-    }
+  const load = useCallback(async () => {
+    const reqId = ++reqRef.current;
+    const stale = () => reqId !== reqRef.current;
     setLoading(true);
     setError(null);
-
-    const cols = "id, title, slug, exam_pattern, subjects, total_marks, starts_at, ends_at, results_released_at, auto_release";
-    const [a, b] = await Promise.all([
-      supabase.from("tests").select(cols).eq("slug", slug).maybeSingle(),
-      supabase.from("tests").select(cols).eq("slug", partnerSlug).maybeSingle(),
-    ]);
-    if (a.error || !a.data) { setError(a.error?.message ?? "Test not found"); setLoading(false); return; }
-    if (b.error || !b.data) { setError(b.error?.message ?? "Partner test not found"); setLoading(false); return; }
-
-    setTest1(a.data as TestRow);
-    setTest2(b.data as TestRow);
-
-    const [r1, r2] = await Promise.all([
-      (supabase.rpc as any)("admin_test_result_sheet", { _test_id: (a.data as any).id }),
-      (supabase.rpc as any)("admin_test_result_sheet", { _test_id: (b.data as any).id }),
-    ]);
-    if (r1.error) setError(r1.error.message);
-    if (r2.error) setError(r2.error.message);
-    const rk = await (supabase.rpc as any)("admin_combined_result_ranks", {
-      _test_a: (a.data as any).id,
-      _test_b: (b.data as any).id,
-    });
-    if (rk.error) setError(rk.error.message);
-    setRankMap(buildCombinedRankMap(rk.data));
-    setRows1((r1.data ?? []) as ResultRow[]);
-    setRows2((r2.data ?? []) as ResultRow[]);
-    setLoading(false);
-  };
-
-  useEffect(() => { load(); }, [slug, partnerSlug]);
-
-  const subjects = useMemo(() => {
-    const set = new Set<string>();
-    [test1, test2].forEach((t) => Array.isArray(t?.subjects) && t!.subjects!.forEach((s) => set.add(s)));
-    [...rows1, ...rows2].forEach((r) => Object.keys(r.subjects ?? {}).forEach((s) => set.add(s)));
-    return sortSubjects(set);
-  }, [test1, test2, rows1, rows2]);
-
-  const merged = useMemo<Merged[]>(() => {
-    if (!test1 || !test2) return [];
-    // Match by roll_number when present, else fall back to user_id
-    const keyOf = (r: ResultRow) => (r.roll_number && r.roll_number.trim() ? `R:${r.roll_number.trim()}` : `U:${r.user_id}`);
-    const map = new Map<string, Merged>();
-
-    const upsert = (r: ResultRow, which: 1 | 2) => {
-      const k = keyOf(r);
-      let m = map.get(k);
-      if (!m) {
-        m = {
-          key: k,
-          user_id: r.user_id,
-          roll_number: r.roll_number,
-          full_name: r.full_name,
-          batch_label: r.batch_code || r.batch_name || "",
-          grandTotal: 0, maxMarks: 0, pct: 0,
-          rankCombined: "—", rankP1: "—", rankP2: "—",
-        };
-        map.set(k, m);
+    try {
+      if (slugs.length < MIN_COMBINED_TESTS) {
+        throw new Error("Pick at least two different tests to combine.");
       }
-      // Prefer the most complete identity info
-      if (!m.full_name && r.full_name) m.full_name = r.full_name;
-      if (!m.roll_number && r.roll_number) m.roll_number = r.roll_number;
-      if (!m.batch_label && (r.batch_code || r.batch_name)) m.batch_label = r.batch_code || r.batch_name || "";
-      if (which === 1) m.p1 = r; else m.p2 = r;
-    };
-    rows1.forEach((r) => upsert(r, 1));
-    rows2.forEach((r) => upsert(r, 2));
+      const { data, error: tErr } = await supabase.from("tests").select(TEST_COLS).in("slug", slugs);
+      if (stale()) return;
+      if (tErr) throw new Error(tErr.message);
+      const bySlug = new Map((data ?? []).map((t: any) => [t.slug, t as TestRow]));
+      const missing = slugs.filter((s) => !bySlug.has(s));
+      if (missing.length) throw new Error(`Test not found: ${missing.join(", ")}`);
+      const ordered = slugs.map((s) => bySlug.get(s)!);
 
-    const list = Array.from(map.values());
+      const rows = await fetchCombinedRows(ordered.map((t) => t.id));
+      if (stale()) return;
+      setTests(ordered);
+      setRawRows(rows);
+    } catch (e) {
+      if (stale()) return;
+      setTests([]);
+      setRawRows([]);
+      setError((e as Error).message || "Unable to load combined result");
+    } finally {
+      if (!stale()) setLoading(false);
+    }
+  }, [slugKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-    // Compute grand total + max marks (only papers attempted count)
-    list.forEach((m) => {
-      let total = 0;
-      let maxM = 0;
-      const p1Present = m.p1 && m.p1.status === "present";
-      const p2Present = m.p2 && m.p2.status === "present";
-      if (p1Present) { total += num(m.p1!.total_score); maxM += num(test1.total_marks); }
-      if (p2Present) { total += num(m.p2!.total_score); maxM += num(test2.total_marks); }
-      m.grandTotal = total;
-      m.maxMarks = maxM;
-      m.pct = maxM > 0 ? (total / maxM) * 100 : 0;
-    });
+  useEffect(() => { load(); }, [load]);
 
-    list.forEach((m) => {
-      const rk = rankMap.get(m.key);
-      m.rankP1 = rankText(rk?.p1, m.p1 ? "ABS" : "—");
-      m.rankP2 = rankText(rk?.p2, m.p2 ? "ABS" : "—");
-      m.rankCombined = rankText(rk?.combined, "ABS");
-    });
+  const n = tests.length;
+  const students = useMemo(() => buildCombinedStudents(rawRows, tests.map((t) => t.id)), [rawRows, tests]);
+  const subjects = useMemo(() => collectSubjects(tests.map((t) => t.subjects), students), [tests, students]);
+  const stats = useMemo(() => computeStats(students, subjects, n), [students, subjects, n]);
 
-    // Sort: combined-rank ascending; ABS at the bottom
-    list.sort((a, b) => {
-      const ra = a.rankCombined === "ABS" || a.rankCombined === "—" ? Number.MAX_SAFE_INTEGER : Number(a.rankCombined);
-      const rb = b.rankCombined === "ABS" || b.rankCombined === "—" ? Number.MAX_SAFE_INTEGER : Number(b.rankCombined);
-      if (ra !== rb) return ra - rb;
-      return (a.full_name ?? "").localeCompare(b.full_name ?? "");
-    });
-    return list;
-  }, [test1, test2, rows1, rows2, rankMap]);
+  // Detailed (per-subject-per-paper) is readable up to 3 papers; beyond that the
+  // table gets very wide, so default to compact. The toggle overrides either way.
+  const detail = detailOverride ?? n <= 3;
+  const totalMarks = tests.reduce((a, t) => a + num(t.total_marks), 0);
+  const mmText = tests.map((t, i) => `${paperLabel(i)} ${num(t.total_marks)}`).join(" + ") + ` = ${totalMarks}`;
+  const testLabel = (t: TestRow) => `${safeFmt(t.starts_at ?? t.ends_at, "dd/MM/yy")} · ${t.title}`;
 
-  // Stats per (subject,paper), per total, per grand
-  const stats = useMemo(() => {
-    const empty = { max: 0, min: 0, avg: 0 };
-    const pSub: Record<string, { p1: typeof empty; p2: typeof empty; tot: typeof empty }> = {};
-    subjects.forEach((s) => (pSub[s] = { p1: { ...empty }, p2: { ...empty }, tot: { ...empty } }));
-    const aggregate = (vals: number[]) =>
-      vals.length === 0 ? { ...empty } : {
-        max: Math.max(...vals),
-        min: Math.min(...vals),
-        avg: Math.round(vals.reduce((a, b) => a + b, 0) / vals.length),
-      };
-    const p1Rows = merged.filter((m) => m.p1 && m.p1.status === "present");
-    const p2Rows = merged.filter((m) => m.p2 && m.p2.status === "present");
-    subjects.forEach((s) => {
-      pSub[s].p1 = aggregate(p1Rows.map((m) => num(m.p1!.subjects?.[s])));
-      pSub[s].p2 = aggregate(p2Rows.map((m) => num(m.p2!.subjects?.[s])));
-      pSub[s].tot = aggregate(merged
-        .filter((m) => (m.p1?.status === "present") || (m.p2?.status === "present"))
-        .map((m) => num(m.p1?.status === "present" ? m.p1!.subjects?.[s] : 0) + num(m.p2?.status === "present" ? m.p2!.subjects?.[s] : 0)));
-    });
-    const total1 = aggregate(p1Rows.map((m) => num(m.p1!.total_score)));
-    const total2 = aggregate(p2Rows.map((m) => num(m.p2!.total_score)));
-    const grand = aggregate(merged.filter((m) => m.maxMarks > 0).map((m) => m.grandTotal));
-    return { pSub, total1, total2, grand };
-  }, [subjects, merged]);
-
-  const t1Label = test1 ? `${safeFmt(test1.starts_at ?? test1.ends_at, "dd/MM/yy")} · ${test1.title}` : "";
-  const t2Label = test2 ? `${safeFmt(test2.starts_at ?? test2.ends_at, "dd/MM/yy")} · ${test2.title}` : "";
-
-  const isReleased = (t: TestRow | null) => {
-    if (!t) return false;
-    if (!t.ends_at) return true;
-    if (t.results_released_at && new Date(t.results_released_at) <= new Date()) return true;
-    if (t.auto_release && new Date(t.ends_at) <= new Date()) return true;
-    return false;
-  };
-  const released = isReleased(test1) && isReleased(test2);
+  const unreleased = tests.filter((t) => !isReleased(t));
+  const released = n > 0 && unreleased.length === 0;
+  const patterns = Array.from(new Set(tests.map((t) => t.exam_pattern).filter(Boolean)));
 
   const sendCombinedResultSms = async () => {
-    if (!test1 || !test2) return;
+    if (n < MIN_COMBINED_TESTS) return;
     setSendingResultSms(true);
     const { data, error: sErr } = await supabase.functions.invoke("prpsms-send-combined-result-sms", {
-      body: { test_id: test1.id, partner_test_id: test2.id },
+      body: { test_id: tests[0].id, partner_test_ids: tests.slice(1).map((t) => t.id) },
     });
     setSendingResultSms(false);
     setSmsConfirmOpen(false);
@@ -255,148 +165,156 @@ const AdminCombinedResultPage = () => {
     }
   };
 
-  const cellNum = (m: Merged, which: 1 | 2, s: string) => {
-    const r = which === 1 ? m.p1 : m.p2;
-    if (!r) return "—";
-    if (r.status === "absent") return "Absent";
-    return String(num(r.subjects?.[s]));
-  };
-  const cellTot = (m: Merged, which: 1 | 2) => {
-    const r = which === 1 ? m.p1 : m.p2;
-    if (!r) return "—";
-    if (r.status === "absent") return "Absent";
-    return String(num(r.total_score));
-  };
-
   // ===== Export helpers =====
-  const buildSheetData = () => {
-    const headerTop: any[] = ["RANK P1", "RANK P2", "RANK COMB", "ROLL NO", "NAME", "BATCH"];
-    subjects.forEach((s) => {
-      const u = s.toUpperCase().slice(0, 5);
-      headerTop.push(`${u} 1`, `${u} 2`, `${u} TOT`);
-    });
-    headerTop.push("TOTAL 1", "TOTAL 2", "GRAND TOTAL", "%AGE");
-
-    const body = merged.map((m) => {
-      const row: any[] = [m.rankP1, m.rankP2, m.rankCombined, m.roll_number ?? "", m.full_name ?? "", m.batch_label];
-      subjects.forEach((s) => {
-        row.push(cellNum(m, 1, s), cellNum(m, 2, s),
-          (m.p1?.status === "present" || m.p2?.status === "present")
-            ? num(m.p1?.status === "present" ? m.p1!.subjects?.[s] : 0) + num(m.p2?.status === "present" ? m.p2!.subjects?.[s] : 0)
-            : "—");
-      });
-      row.push(cellTot(m, 1), cellTot(m, 2), m.maxMarks > 0 ? m.grandTotal : "—", m.maxMarks > 0 ? m.pct.toFixed(2) : "—");
-      return row;
-    });
-
-    const footerRow = (k: "max" | "min" | "avg") => {
-      const r: any[] = [k.toUpperCase(), "", "", "", "", ""];
-      subjects.forEach((s) => r.push(stats.pSub[s].p1[k], stats.pSub[s].p2[k], stats.pSub[s].tot[k]));
-      r.push(stats.total1[k], stats.total2[k], stats.grand[k], "");
-      return r;
-    };
-    return { header: headerTop, body, footer: [footerRow("max"), footerRow("min"), footerRow("avg")] };
-  };
-
   const downloadXLSX = async () => {
-    if (!test1 || !test2) return;
-    const XLSX = await import("xlsx");
-    const { header, body, footer } = buildSheetData();
-    const wsData: any[][] = [
-      ["BANSAL CLASSES PVT. LTD. — COMBINED RESULT"],
-      [`PAPER 1: ${test1.title}    PAPER 2: ${test2.title}`],
-      [`M.M.: P1 ${test1.total_marks} + P2 ${test2.total_marks} = ${test1.total_marks + test2.total_marks}`],
-      [],
-      header,
-      ...body,
-      [],
-      ...footer,
-    ];
-    const ws = XLSX.utils.aoa_to_sheet(wsData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Combined Result");
-    const fname = `COMBINED_${test1.title.replace(/\s+/g, "_")}__${test2.title.replace(/\s+/g, "_")}.xlsx`;
-    XLSX.writeFile(wb, fname);
+    if (n < MIN_COMBINED_TESTS) return;
+    try {
+      const XLSX = await import("xlsx");
+      // Excel scrolls, so it always carries the full per-paper detail.
+      const { header, body, footer } = buildSheetData(students, subjects, n, stats, true);
+      const wsData: any[][] = [
+        ["BANSAL CLASSES PVT. LTD. — COMBINED RESULT"],
+        ...tests.map((t, i) => [`${paperLabel(i)}: ${t.title}  (M.M. ${num(t.total_marks)})`]),
+        [`M.M.: ${mmText}`],
+        [],
+        header,
+        ...body,
+        [],
+        ...footer,
+      ];
+      const ws = XLSX.utils.aoa_to_sheet(wsData);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Combined Result");
+      XLSX.writeFile(wb, `${exportBaseName("COMBINED", tests.map((t) => t.title))}.xlsx`);
+    } catch (e) {
+      console.error(e);
+      toast.error("Could not generate the Excel file");
+    }
   };
 
   const downloadMasterPDF = async () => {
-    if (!test1 || !test2) return;
-    const { default: JsPdf } = await import("jspdf");
-    const { default: autoTable } = await import("jspdf-autotable");
-    const { header, body, footer } = buildSheetData();
-    const doc = new JsPdf({ orientation: "landscape", unit: "pt", format: "a3" });
-    const pageW = doc.internal.pageSize.getWidth();
-    const pageH = doc.internal.pageSize.getHeight();
+    if (n < MIN_COMBINED_TESTS) return;
+    try {
+      const { default: JsPdf } = await import("jspdf");
+      const { default: autoTable } = await import("jspdf-autotable");
+      const { header, body, footer } = buildSheetData(students, subjects, n, stats, detail);
+      const doc = new JsPdf({ orientation: "landscape", unit: "pt", format: "a3" });
+      const pageW = doc.internal.pageSize.getWidth();
+      const pageH = doc.internal.pageSize.getHeight();
 
-    const drawHeader = () => {
       doc.setFont("helvetica", "bold");
-      doc.setFontSize(13);
-      doc.setTextColor(30, 41, 59);
-      doc.text("BANSAL CLASSES PVT. LTD. — COMBINED RESULT", pageW / 2, 30, { align: "center" });
       doc.setFontSize(10);
-      doc.setTextColor(249, 115, 22);
-      doc.text(`P1: ${test1.title}   ·   P2: ${test2.title}`, pageW / 2, 48, { align: "center" });
-      doc.setTextColor(60);
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(9);
-      doc.text(`M.M.: P1 ${test1.total_marks} + P2 ${test2.total_marks} = ${test1.total_marks + test2.total_marks}    ·    Students: ${merged.length}`, pageW / 2, 62, { align: "center" });
-    };
+      const legendAll = doc.splitTextToSize(
+        tests.map((t, i) => `${paperLabel(i)}: ${t.title}`).join("   ·   "),
+        pageW - 60,
+      ) as string[];
+      const legend = legendAll.length > 4 ? [...legendAll.slice(0, 3), `${legendAll[3].slice(0, 120)} …`] : legendAll;
+      const mmY = 48 + legend.length * 12;
+      const topMargin = mmY + 16;
 
-    autoTable(doc, {
-      startY: 78,
-      margin: { top: 78, left: 20, right: 20, bottom: 28 },
-      head: [header],
-      body,
-      foot: footer,
-      theme: "grid",
-      styles: { fontSize: 7, cellPadding: 2.5, halign: "center", textColor: 20 },
-      headStyles: { fillColor: [30, 41, 59], textColor: 255, fontStyle: "bold", fontSize: 7 },
-      footStyles: { fillColor: [248, 250, 252], textColor: 20, fontStyle: "bold" },
-      alternateRowStyles: { fillColor: [253, 250, 245] },
-      didDrawPage: () => {
-        drawHeader();
-        const pageCount = (doc as any).internal.getNumberOfPages();
-        const current = (doc as any).internal.getCurrentPageInfo().pageNumber;
+      const drawHeader = () => {
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(13);
+        doc.setTextColor(30, 41, 59);
+        doc.text("BANSAL CLASSES PVT. LTD. — COMBINED RESULT", pageW / 2, 30, { align: "center" });
+        doc.setFontSize(10);
+        doc.setTextColor(249, 115, 22);
+        legend.forEach((l, i) => doc.text(l, pageW / 2, 48 + i * 12, { align: "center" }));
+        doc.setTextColor(60);
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(9);
+        doc.text(`M.M.: ${mmText}    ·    Students: ${students.length}`, pageW / 2, mmY, { align: "center" });
+      };
+
+      // Very wide sheets are split across page-wide strips with roll/name repeated.
+      const wide = header.length > 28;
+      autoTable(doc, {
+        startY: topMargin,
+        margin: { top: topMargin, left: 20, right: 20, bottom: 28 },
+        head: [header],
+        body,
+        foot: footer,
+        theme: "grid",
+        styles: { fontSize: wide ? 6 : 7, cellPadding: 2.5, halign: "center", textColor: 20 },
+        headStyles: { fillColor: [30, 41, 59], textColor: 255, fontStyle: "bold", fontSize: wide ? 6 : 7 },
+        footStyles: { fillColor: [248, 250, 252], textColor: 20, fontStyle: "bold" },
+        alternateRowStyles: { fillColor: [253, 250, 245] },
+        ...(wide ? { horizontalPageBreak: true, horizontalPageBreakRepeat: [n + 1, n + 2] } : {}),
+        didDrawPage: () => drawHeader(),
+      });
+
+      // Page numbers need the final page count, so stamp them after layout.
+      const pageCount = doc.getNumberOfPages();
+      for (let p = 1; p <= pageCount; p++) {
+        doc.setPage(p);
         doc.setFontSize(8);
         doc.setTextColor(120);
-        doc.text(`Generated ${format(new Date(), "dd MMM yyyy HH:mm")} · Page ${current}/${pageCount}`, pageW / 2, pageH - 14, { align: "center" });
-      },
-    });
-    doc.save(`COMBINED_RESULT_${test1.title.replace(/\s+/g, "_")}__${test2.title.replace(/\s+/g, "_")}.pdf`);
+        doc.text(`Generated ${format(new Date(), "dd MMM yyyy HH:mm")} · Page ${p}/${pageCount}`, pageW / 2, pageH - 14, { align: "center" });
+      }
+      doc.save(`${exportBaseName("COMBINED_RESULT", tests.map((t) => t.title))}.pdf`);
+    } catch (e) {
+      console.error(e);
+      toast.error("Could not generate the PDF");
+    }
   };
 
   if (loading) {
     return <div className="flex items-center justify-center p-10"><Loader2 className="h-6 w-6 animate-spin text-primary" /></div>;
   }
-  if (error || !test1 || !test2) {
+  if (error || n < MIN_COMBINED_TESTS) {
     return (
       <div className="p-6">
         <Link to={`/admin/tests/${slug}/result`} className="text-xs font-semibold text-primary">← Back to result</Link>
         <p className="mt-4 text-sm text-destructive">{error ?? "Unable to load combined result"}</p>
+        <button onClick={load} className="mt-3 rounded-lg border border-border px-3 py-1.5 text-xs font-semibold hover:bg-muted">
+          Retry
+        </button>
       </div>
     );
   }
+
+  const cellCls = "border border-border px-2 py-1.5 text-center";
+  const absentClass = (s: string) => (s === "Absent" ? "text-muted-foreground italic" : "");
+  const subjSpan = detail ? n + 1 : 1;
 
   return (
     <div className="p-4 lg:p-6 space-y-5">
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div className="flex items-center gap-3">
-          <Link to={`/admin/tests/${test1.slug}/result`} className="rounded-lg border border-border p-2 hover:bg-muted">
+          <Link to={`/admin/tests/${tests[0].slug}/result`} className="rounded-lg border border-border p-2 hover:bg-muted">
             <ArrowLeft className="h-4 w-4" />
           </Link>
           <div>
-            <h1 className="text-xl font-bold text-foreground">Combined Result</h1>
-            <p className="text-xs text-muted-foreground">
-              <span className="font-semibold">P1:</span> {t1Label} &nbsp;·&nbsp; <span className="font-semibold">P2:</span> {t2Label}
-              &nbsp;·&nbsp; M.M. {test1.total_marks} + {test2.total_marks} = {test1.total_marks + test2.total_marks}
-            </p>
+            <h1 className="text-xl font-bold text-foreground">
+              Combined Result <span className="text-sm font-semibold text-muted-foreground">({n} papers)</span>
+            </h1>
+            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-muted-foreground">
+              {tests.map((t, i) => (
+                <span key={t.id}><span className="font-semibold">{paperLabel(i)}:</span> {testLabel(t)}</span>
+              ))}
+            </div>
+            <p className="text-xs text-muted-foreground">M.M. {mmText}</p>
           </div>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex rounded-lg border border-border overflow-hidden text-xs font-semibold" role="group" aria-label="Column detail">
+            <button
+              onClick={() => setDetailOverride(true)}
+              className={`px-3 py-1.5 ${detail ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
+              title="Show every paper's marks per subject"
+            >Detailed</button>
+            <button
+              onClick={() => setDetailOverride(false)}
+              className={`px-3 py-1.5 ${!detail ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
+              title="Show only subject totals — fits many papers on screen"
+            >Compact</button>
+          </div>
           <button
             onClick={() => setSmsConfirmOpen(true)}
-            disabled={!released || sendingResultSms || merged.length === 0}
-            title={released ? "Send combined result SMS to all students (present + absent)" : "Available after both papers' results are released"}
+            disabled={!released || sendingResultSms || students.length === 0}
+            title={released
+              ? "Send combined result SMS to all students (present + absent)"
+              : `Available after every paper's result is released (pending: ${unreleased.map((t) => t.title).join(", ")})`}
             className="rounded-lg border border-primary/40 bg-primary/5 px-3 py-1.5 text-xs font-bold text-primary hover:bg-primary/10 inline-flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {sendingResultSms ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <MessageSquare className="h-3.5 w-3.5" />}
@@ -411,106 +329,126 @@ const AdminCombinedResultPage = () => {
         </div>
       </div>
 
-      {merged.length === 0 ? (
+      {(truncated || patterns.length > 1 || (!released && unreleased.length > 0)) && (
+        <div className="space-y-2">
+          {truncated && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-2.5 text-[11px] text-amber-800 flex items-start gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              Only the first {n} papers are combined — the maximum is 10.
+            </div>
+          )}
+          {patterns.length > 1 && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-2.5 text-[11px] text-amber-800 flex items-start gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              These papers use different exam patterns ({patterns.join(", ")}). Combined ranks use P1's pattern ({tests[0].exam_pattern}) for subject tie-breaks.
+            </div>
+          )}
+          {unreleased.length > 0 && (
+            <div className="rounded-lg border border-border bg-muted/30 p-2.5 text-[11px] text-muted-foreground flex items-start gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              Results not released yet for: {unreleased.map((t) => t.title).join(", ")}. The SMS is disabled until every paper is released.
+            </div>
+          )}
+        </div>
+      )}
+
+      {students.length === 0 ? (
         <div className="rounded-xl border border-border bg-card p-10 text-center text-sm text-muted-foreground">
-          No students found for either paper.
+          No students found for any of the selected papers.
         </div>
       ) : (
         <div className="rounded-xl border border-border bg-card overflow-x-auto">
           <table className="w-full text-[11px] border-collapse">
             <thead>
               <tr className="bg-muted/60 text-foreground">
-                <th rowSpan={2} className="border border-border px-2 py-2 text-center">RANK P1</th>
-                <th rowSpan={2} className="border border-border px-2 py-2 text-center">RANK P2</th>
+                {tests.map((_, i) => (
+                  <th key={`rk-${i}`} rowSpan={2} className="border border-border px-2 py-2 text-center">RANK {paperLabel(i)}</th>
+                ))}
                 <th rowSpan={2} className="border border-border px-2 py-2 text-center bg-primary/10">RANK COMB.</th>
                 <th rowSpan={2} className="border border-border px-2 py-2 text-left">ROLL NO</th>
                 <th rowSpan={2} className="border border-border px-2 py-2 text-left">NAME</th>
                 <th rowSpan={2} className="border border-border px-2 py-2 text-left">BATCH</th>
                 {subjects.map((s) => (
-                  <th key={s} colSpan={3} className="border border-border px-2 py-1.5 text-center bg-muted/80">{s.toUpperCase().slice(0, 5)}</th>
+                  <th key={s} colSpan={subjSpan} className="border border-border px-2 py-1.5 text-center bg-muted/80">{s.toUpperCase().slice(0, 5)}</th>
                 ))}
-                <th colSpan={3} className="border border-border px-2 py-1.5 text-center bg-primary/10">TOTAL</th>
+                <th colSpan={n + 1} className="border border-border px-2 py-1.5 text-center bg-primary/10">TOTAL</th>
                 <th rowSpan={2} className="border border-border px-2 py-2 text-center bg-primary/10">%AGE</th>
                 <th rowSpan={2} className="border border-border px-2 py-2 text-center">VIEW</th>
               </tr>
               <tr className="bg-muted/40 text-foreground">
                 {subjects.map((s) => (
                   <Fragment key={s}>
-                    <th className="border border-border px-1 py-1 text-center font-normal">P1</th>
-                    <th className="border border-border px-1 py-1 text-center font-normal">P2</th>
+                    {detail && tests.map((_, i) => (
+                      <th key={i} className="border border-border px-1 py-1 text-center font-normal">{paperLabel(i)}</th>
+                    ))}
                     <th className="border border-border px-1 py-1 text-center">TOT</th>
                   </Fragment>
                 ))}
-                <th className="border border-border px-1 py-1 text-center font-normal">P1</th>
-                <th className="border border-border px-1 py-1 text-center font-normal">P2</th>
+                {tests.map((_, i) => (
+                  <th key={i} className="border border-border px-1 py-1 text-center font-normal">{paperLabel(i)}</th>
+                ))}
                 <th className="border border-border px-1 py-1 text-center bg-primary/10">GRAND</th>
               </tr>
             </thead>
             <tbody>
-              {merged.map((m) => {
-                const absentClass = (s: string) => s === "Absent" ? "text-muted-foreground italic" : "";
-                const subjTot = (s: string) => {
-                  const has1 = m.p1?.status === "present";
-                  const has2 = m.p2?.status === "present";
-                  if (!has1 && !has2) return "—";
-                  return num(has1 ? m.p1!.subjects?.[s] : 0) + num(has2 ? m.p2!.subjects?.[s] : 0);
-                };
-                return (
-                  <tr key={m.key} className="text-foreground hover:bg-muted/30">
-                    <td className="border border-border px-2 py-1.5 text-center font-semibold">{m.rankP1}</td>
-                    <td className="border border-border px-2 py-1.5 text-center font-semibold">{m.rankP2}</td>
-                    <td className="border border-border px-2 py-1.5 text-center font-bold bg-primary/5">{m.rankCombined}</td>
-                    <td className="border border-border px-2 py-1.5">{m.roll_number ?? "—"}</td>
-                    <td className="border border-border px-2 py-1.5 font-medium">{m.full_name ?? "—"}</td>
-                    <td className="border border-border px-2 py-1.5">{m.batch_label || "—"}</td>
-                    {subjects.map((s) => {
-                      const v1 = cellNum(m, 1, s);
-                      const v2 = cellNum(m, 2, s);
-                      return (
-                        <Fragment key={`${m.key}-${s}`}>
-                          <td className={`border border-border px-2 py-1.5 text-center ${absentClass(v1)}`}>{v1}</td>
-                          <td className={`border border-border px-2 py-1.5 text-center ${absentClass(v2)}`}>{v2}</td>
-                          <td className="border border-border px-2 py-1.5 text-center font-semibold">{subjTot(s)}</td>
-                        </Fragment>
-                      );
-                    })}
-                    <td className={`border border-border px-2 py-1.5 text-center ${absentClass(cellTot(m, 1))}`}>{cellTot(m, 1)}</td>
-                    <td className={`border border-border px-2 py-1.5 text-center ${absentClass(cellTot(m, 2))}`}>{cellTot(m, 2)}</td>
-                    <td className="border border-border px-2 py-1.5 text-center font-bold bg-primary/5">{m.maxMarks > 0 ? m.grandTotal : "—"}</td>
-                    <td className="border border-border px-2 py-1.5 text-center bg-primary/5">{m.maxMarks > 0 ? m.pct.toFixed(2) : "—"}</td>
-                    <td className="border border-border px-2 py-1.5 text-center">
-                      <div className="inline-flex items-center gap-1">
-                        {m.p1 && m.p1.status === "present" && (
-                          <Link to={`/admin/tests/${test1.slug}/result`} title={`P1 result`} className="text-primary"><User2 className="h-3.5 w-3.5" /></Link>
-                        )}
-                        {m.p2 && m.p2.status === "present" && (
-                          <Link to={`/admin/tests/${test2.slug}/result`} title={`P2 result`} className="text-primary"><User2 className="h-3.5 w-3.5" /></Link>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+              {students.map((m) => (
+                <tr key={m.key} className="text-foreground hover:bg-muted/30">
+                  {tests.map((_, i) => (
+                    <td key={i} className={`${cellCls} font-semibold`}>{paperRankText(m, i)}</td>
+                  ))}
+                  <td className={`${cellCls} font-bold bg-primary/5`}>{combinedRankText(m)}</td>
+                  <td className="border border-border px-2 py-1.5">{m.roll_number ?? "—"}</td>
+                  <td className="border border-border px-2 py-1.5 font-medium">{m.full_name ?? "—"}</td>
+                  <td className="border border-border px-2 py-1.5">{m.batch_label || "—"}</td>
+                  {subjects.map((s) => {
+                    const t = subjectTotal(m, s);
+                    return (
+                      <Fragment key={`${m.key}-${s}`}>
+                        {detail && tests.map((_, i) => {
+                          const v = cellSubject(m, i, s);
+                          return <td key={i} className={`${cellCls} ${absentClass(v)}`}>{v}</td>;
+                        })}
+                        <td className={`${cellCls} font-semibold`}>{t === null ? "—" : t}</td>
+                      </Fragment>
+                    );
+                  })}
+                  {tests.map((_, i) => {
+                    const v = cellTotal(m, i);
+                    return <td key={i} className={`${cellCls} ${absentClass(v)}`}>{v}</td>;
+                  })}
+                  <td className={`${cellCls} font-bold bg-primary/5`}>{m.maxMarks > 0 ? m.grandTotal : "—"}</td>
+                  <td className={`${cellCls} bg-primary/5`}>{m.pct !== null ? m.pct.toFixed(2) : "—"}</td>
+                  <td className={cellCls}>
+                    <div className="inline-flex items-center gap-1.5">
+                      {tests.map((t, i) => m.cells[i]?.status === "present" && (
+                        <Link key={t.id} to={`/admin/tests/${t.slug}/result`} title={`${paperLabel(i)} result`} className="text-primary inline-flex items-center">
+                          <User2 className="h-3.5 w-3.5" /><span className="text-[9px] font-bold">{i + 1}</span>
+                        </Link>
+                      ))}
+                      {!hasAnyAttempt(m) && <span className="text-muted-foreground">—</span>}
+                    </div>
+                  </td>
+                </tr>
+              ))}
             </tbody>
             <tfoot className="bg-muted/40 font-bold text-foreground">
               {(["max", "min", "avg"] as const).map((k) => (
                 <tr key={k}>
-                  <td className="border border-border px-2 py-1.5"></td>
-                  <td className="border border-border px-2 py-1.5"></td>
+                  {tests.map((_, i) => <td key={i} className="border border-border px-2 py-1.5"></td>)}
                   <td className="border border-border px-2 py-1.5 uppercase">{k}</td>
                   <td className="border border-border px-2 py-1.5"></td>
                   <td className="border border-border px-2 py-1.5"></td>
                   <td className="border border-border px-2 py-1.5"></td>
                   {subjects.map((s) => (
                     <Fragment key={`${k}-${s}`}>
-                      <td className="border border-border px-2 py-1.5 text-center">{stats.pSub[s].p1[k]}</td>
-                      <td className="border border-border px-2 py-1.5 text-center">{stats.pSub[s].p2[k]}</td>
-                      <td className="border border-border px-2 py-1.5 text-center">{stats.pSub[s].tot[k]}</td>
+                      {detail && tests.map((_, i) => (
+                        <td key={i} className={cellCls}>{stats.perSubject[s].tests[i][k]}</td>
+                      ))}
+                      <td className={cellCls}>{stats.perSubject[s].tot[k]}</td>
                     </Fragment>
                   ))}
-                  <td className="border border-border px-2 py-1.5 text-center">{stats.total1[k]}</td>
-                  <td className="border border-border px-2 py-1.5 text-center">{stats.total2[k]}</td>
-                  <td className="border border-border px-2 py-1.5 text-center bg-primary/5">{stats.grand[k]}</td>
+                  {tests.map((_, i) => <td key={i} className={cellCls}>{stats.tests[i][k]}</td>)}
+                  <td className={`${cellCls} bg-primary/5`}>{stats.grand[k]}</td>
                   <td className="border border-border px-2 py-1.5"></td>
                   <td className="border border-border px-2 py-1.5"></td>
                 </tr>
@@ -520,7 +458,7 @@ const AdminCombinedResultPage = () => {
         </div>
       )}
 
-      {smsConfirmOpen && test1 && test2 && (
+      {smsConfirmOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <div
             className="w-full max-w-md rounded-2xl bg-card border border-border shadow-2xl"
@@ -535,7 +473,7 @@ const AdminCombinedResultPage = () => {
                   <h3 className="text-base font-bold text-foreground">Send Combined Result SMS</h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
                     Each student — and their registered parent contact, if on file — will receive
-                    the combined P1+P2 subject-wise score & rank (or "Absent") for these papers.
+                    the combined {tests.map((_, i) => paperLabel(i)).join("+")} subject-wise score & rank (or "Absent") for these papers.
                   </p>
                 </div>
               </div>
@@ -551,17 +489,18 @@ const AdminCombinedResultPage = () => {
             <div className="p-4 space-y-3">
               <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-1.5">
                 <div className="text-[11px] uppercase tracking-wide text-muted-foreground font-semibold">Papers</div>
-                <div className="text-sm font-bold text-foreground">{test1.title}</div>
-                <div className="text-sm font-bold text-foreground">{test2.title}</div>
-                <div className="text-[11px] text-muted-foreground">
-                  M.M. {test1.total_marks} + {test2.total_marks} = {test1.total_marks + test2.total_marks}
+                <div className="max-h-40 overflow-auto space-y-1">
+                  {tests.map((t, i) => (
+                    <div key={t.id} className="text-sm font-bold text-foreground">{paperLabel(i)} · {t.title}</div>
+                  ))}
                 </div>
+                <div className="text-[11px] text-muted-foreground">M.M. {mmText}</div>
               </div>
 
               <div className="grid grid-cols-1 gap-2">
                 <div className="rounded-lg border border-border bg-card p-2.5 text-center">
                   <div className="text-[10px] uppercase tracking-wide text-muted-foreground font-semibold">Students</div>
-                  <div className="text-lg font-bold text-foreground">{merged.length}</div>
+                  <div className="text-lg font-bold text-foreground">{students.length}</div>
                 </div>
               </div>
 
@@ -585,7 +524,7 @@ const AdminCombinedResultPage = () => {
                 className="rounded-lg bg-primary px-3 py-1.5 text-xs font-bold text-primary-foreground hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
               >
                 {sendingResultSms && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Send to {merged.length} student{merged.length === 1 ? "" : "s"}
+                Send to {students.length} student{students.length === 1 ? "" : "s"}
               </button>
             </div>
           </div>
