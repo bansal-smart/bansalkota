@@ -113,3 +113,57 @@ describe("addTotals", () => {
     expect(addTotals(emptyTotals(), null)).toEqual(emptyTotals());
   });
 });
+
+import { SMS_TEST_NAME_FALLBACK, SMS_TEST_NAME_MAX, buildSmsTestName, clampSmsName } from "../../supabase/functions/_shared/combinedSms";
+
+describe("buildSmsTestName", () => {
+  const titles = ["RT-09_04-10-2026_12th_JEE [Main]", "RT-09_05-10-2026_12th_JEE [Main]", "P3", "P4", "P5"];
+
+  it("uses only the first paper's title, however many papers are combined", () => {
+    expect(buildSmsTestName(titles)).toBe("RT-09_04-10-2026_12th_JEE [Main]");
+    expect(buildSmsTestName(titles)).not.toContain("+");
+    expect(buildSmsTestName(titles)).not.toContain("P3");
+  });
+
+  it("never exceeds the cap and marks a cut with plain '..'", () => {
+    const long = "RTS_PT-06_20-12-2026_JEE [Main] (Copy) (Copy) (Copy)";
+    const out = buildSmsTestName([long, "x"]);
+    expect(Array.from(out).length).toBeLessThanOrEqual(SMS_TEST_NAME_MAX);
+    expect(out.endsWith("..")).toBe(true);
+    expect(out.startsWith("RTS_PT-06_20-12-2026_JEE [Main]")).toBe(true);
+  });
+
+  it("leaves a title that already fits untouched (exactly at the cap too)", () => {
+    const exact = "a".repeat(SMS_TEST_NAME_MAX);
+    expect(buildSmsTestName([exact])).toBe(exact);
+    expect(buildSmsTestName(["a".repeat(SMS_TEST_NAME_MAX + 1)])).toHaveLength(SMS_TEST_NAME_MAX);
+  });
+
+  it("prefers an admin's custom name, trimmed and capped", () => {
+    expect(buildSmsTestName(titles, "  JEE Main Combined  ")).toBe("JEE Main Combined");
+    expect(Array.from(buildSmsTestName(titles, "x".repeat(200))).length).toBe(SMS_TEST_NAME_MAX);
+  });
+
+  it("ignores a blank / non-string custom name and falls back to the first title", () => {
+    expect(buildSmsTestName(titles, "   ")).toBe(titles[0]);
+    expect(buildSmsTestName(titles, 42 as unknown as string)).toBe("42");
+    expect(buildSmsTestName(titles, undefined)).toBe(titles[0]);
+    expect(buildSmsTestName(titles, null)).toBe(titles[0]);
+  });
+
+  it("is never empty (the DLT template rejects empty variables)", () => {
+    expect(buildSmsTestName([])).toBe(SMS_TEST_NAME_FALLBACK);
+    expect(buildSmsTestName(["   ", "x"])).toBe(SMS_TEST_NAME_FALLBACK);
+    expect(buildSmsTestName(["\n\t"])).toBe(SMS_TEST_NAME_FALLBACK);
+  });
+
+  it("collapses whitespace and control characters", () => {
+    expect(clampSmsName("PT-01 \n\t  Paper\u0000 1")).toBe("PT-01 Paper 1");
+  });
+
+  it("does not split an emoji when cutting", () => {
+    const out = clampSmsName("😀".repeat(60));
+    expect(Array.from(out).length).toBeLessThanOrEqual(SMS_TEST_NAME_MAX);
+    expect(out).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  });
+});

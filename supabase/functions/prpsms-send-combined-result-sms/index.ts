@@ -13,6 +13,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { prpsmsSend, renderTemplate, toDestNumber } from "../_shared/prpsms.ts";
 import {
+  buildSmsTestName,
   clampChunk,
   clampOffset,
   contiguousDone,
@@ -39,8 +40,6 @@ const TIME_BUDGET_MS = 100_000; // stop taking new students well before the 150 
 const LEGACY_TIME_BUDGET_MS = 120_000; // one-shot callers (old page) get a bit longer, still < 150 s
 const DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// A "Result" template variable is a short DLT slot; keep the joined title sane.
-const TEST_NAME_MAX = 60;
 const PURPOSE_STUDENT = "combined_result_release";
 const PURPOSE_PARENT = "combined_result_release_parent";
 const PURPOSE_SKIPPED = "combined_result_release_skipped";
@@ -93,6 +92,7 @@ Deno.serve(async (req) => {
       offset?: number;
       limit?: number;
       dry_run?: boolean;
+      sms_test_name?: string; // optional admin override for the name shown in the SMS
     };
 
     // Accept the old single-partner shape and the new list. Order = paper order.
@@ -219,11 +219,9 @@ Deno.serve(async (req) => {
       return parts.length ? `${parts.join(", ")}, Rank ${rank}` : `Score ${num(r.grand_total)}, Rank ${rank}`;
     };
 
-    const names = tests.map((t) => t.title as string);
-    const joined = names.join(" + ");
-    const testName = names.length > 2 && joined.length > TEST_NAME_MAX
-      ? `${names[0]} + ${names.length - 1} more`
-      : joined;
+    // ONE short name (first paper by default, or the admin's custom text): joining
+    // every paper title made the message too long for the DLT template.
+    const testName = buildSmsTestName(tests.map((t) => t.title as string), body.sms_test_name);
     const dateStr = (() => {
       // Latest paper that has a date; fall back to today.
       const withDate = [...tests].reverse().find((t) => t.starts_at || t.ends_at);

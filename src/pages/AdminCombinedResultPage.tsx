@@ -23,7 +23,7 @@ import {
   type CombinedSheetRow,
 } from "@/lib/combinedSheet";
 // Pure counters shared with the edge function (single source of truth).
-import { addTotals, emptyTotals, type ChunkTotals } from "../../supabase/functions/_shared/combinedSms";
+import { addTotals, buildSmsTestName, emptyTotals, SMS_TEST_NAME_MAX, type ChunkTotals } from "../../supabase/functions/_shared/combinedSms";
 
 type SmsState = "idle" | "running" | "paused" | "done";
 const SMS_CHUNK = 40; // students (plus parents) per request — ~1 min, well under the 150 s edge timeout
@@ -114,6 +114,8 @@ const AdminCombinedResultPage = () => {
   const [smsProgress, setSmsProgress] = useState({ processed: 0, total: 0 });
   const [smsTotals, setSmsTotals] = useState<ChunkTotals>(emptyTotals());
   const [smsMessage, setSmsMessage] = useState<string | null>(null);
+  // Optional override for the name printed in the SMS (default: first paper's title).
+  const [smsName, setSmsName] = useState("");
   const smsStopRef = useRef(false);
   const smsResumeRef = useRef<{ offset: number; totals: ChunkTotals } | null>(null);
   const sendingResultSms = smsState === "running";
@@ -191,7 +193,7 @@ const AdminCombinedResultPage = () => {
       let data: any = null;
       for (let attempt = 0; ; attempt++) {
         const { data: d, error: sErr } = await supabase.functions.invoke("prpsms-send-combined-result-sms", {
-          body: { test_id: tests[0].id, partner_test_ids: tests.slice(1).map((t) => t.id), offset, limit: SMS_CHUNK },
+          body: { test_id: tests[0].id, partner_test_ids: tests.slice(1).map((t) => t.id), offset, limit: SMS_CHUNK, sms_test_name: smsName.trim() || undefined },
         });
         if (!sErr && !d?.error) { data = d; break; }
         const { message, status } = sErr ? await readFnError(sErr) : { message: String(d.error), status: null };
@@ -567,6 +569,26 @@ const AdminCombinedResultPage = () => {
                   ))}
                 </div>
                 <div className="text-[11px] text-muted-foreground">M.M. {mmText}</div>
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="sms-test-name" className="text-[11px] uppercase tracking-wide text-muted-foreground font-semibold">
+                  Name shown in the SMS
+                </label>
+                <input
+                  id="sms-test-name"
+                  value={smsName}
+                  onChange={(e) => setSmsName(e.target.value)}
+                  maxLength={SMS_TEST_NAME_MAX}
+                  disabled={smsState === "running"}
+                  placeholder={buildSmsTestName(tests.map((t) => t.title))}
+                  className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm disabled:opacity-60"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  SMS will say: <b className="text-foreground">“Result of Test {buildSmsTestName(tests.map((t) => t.title), smsName)}”</b>
+                  {" "}— only one short name is used, however many papers are combined (max {SMS_TEST_NAME_MAX} characters).
+                  Leave blank to use the first paper's title.
+                </p>
               </div>
 
               <div className="grid grid-cols-1 gap-2">

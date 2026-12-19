@@ -4,6 +4,33 @@
 export const DEFAULT_CHUNK = 40;
 export const MAX_CHUNK = 100;
 
+// The "test name" is a single DLT template variable. Long values (several paper
+// titles joined together) make the message too long / fail template validation,
+// so the combined SMS shows ONE short name. Single-test Result SMS have been
+// accepted with names up to ~53 chars; stay comfortably inside that.
+export const SMS_TEST_NAME_MAX = 40;
+export const SMS_TEST_NAME_FALLBACK = "Combined Result";
+
+/** Strip control chars, collapse whitespace, and cut to `max` (ending ".." — plain ASCII so the SMS stays GSM-7). */
+export function clampSmsName(value: unknown, max = SMS_TEST_NAME_MAX): string {
+  const t = String(value ?? "")
+    // eslint-disable-next-line no-control-regex -- stripping control characters is the point
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = Array.from(t); // code points, never splits an emoji / surrogate pair
+  if (chars.length <= max) return t;
+  return chars.slice(0, max - 2).join("").trimEnd() + "..";
+}
+
+/**
+ * Name shown in the combined-result SMS: an admin-supplied custom name if given,
+ * otherwise the FIRST paper's title. Always non-empty and <= SMS_TEST_NAME_MAX.
+ */
+export function buildSmsTestName(titles: string[], custom?: unknown): string {
+  return clampSmsName(custom) || clampSmsName(titles[0]) || SMS_TEST_NAME_FALLBACK;
+}
+
 /** Recipients per request. Bad / missing input falls back to the default. */
 export function clampChunk(limit: unknown): number {
   const n = Math.floor(Number(limit));
