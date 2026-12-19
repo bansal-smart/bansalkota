@@ -22,6 +22,25 @@ import {
   subjectTotal,
   type CombinedSheetRow,
 } from "@/lib/combinedSheet";
+// Pure counters shared with the edge function (single source of truth).
+import { addTotals, emptyTotals, type ChunkTotals } from "../../supabase/functions/_shared/combinedSms";
+
+type SmsState = "idle" | "running" | "paused" | "done";
+const SMS_CHUNK = 40; // students (plus parents) per request — ~1 min, well under the 150 s edge timeout
+const SMS_MAX_RETRIES = 2;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// supabase-js hides the real reason behind "Edge Function returned a non-2xx
+// status code"; the actual message is in the response body.
+const readFnError = async (e: any): Promise<{ message: string; status: number | null }> => {
+  const status: number | null = typeof e?.context?.status === "number" ? e.context.status : null;
+  try {
+    const body = await e?.context?.json?.();
+    if (body?.error) return { message: String(body.error), status };
+  } catch { /* body was not JSON (e.g. a gateway 504 page) */ }
+  if (status === 504 || status === 546) return { message: "The server timed out on this batch", status };
+  return { message: e?.message ?? "Unknown error", status };
+};
 
 type TestRow = {
   id: string;
@@ -91,7 +110,13 @@ const AdminCombinedResultPage = () => {
   const [error, setError] = useState<string | null>(null);
   const [detailOverride, setDetailOverride] = useState<boolean | null>(null);
   const [smsConfirmOpen, setSmsConfirmOpen] = useState(false);
-  const [sendingResultSms, setSendingResultSms] = useState(false);
+  const [smsState, setSmsState] = useState<SmsState>("idle");
+  const [smsProgress, setSmsProgress] = useState({ processed: 0, total: 0 });
+  const [smsTotals, setSmsTotals] = useState<ChunkTotals>(emptyTotals());
+  const [smsMessage, setSmsMessage] = useState<string | null>(null);
+  const smsStopRef = useRef(false);
+  const smsResumeRef = useRef<{ offset: number; totals: ChunkTotals } | null>(null);
+  const sendingResultSms = smsState === "running";
   const reqRef = useRef(0);
 
   const load = useCallback(async () => {
@@ -143,27 +168,74 @@ const AdminCombinedResultPage = () => {
   const released = n > 0 && unreleased.length === 0;
   const patterns = Array.from(new Set(tests.map((t) => t.exam_pattern).filter(Boolean)));
 
-  const sendCombinedResultSms = async () => {
-    if (n < MIN_COMBINED_TESTS) return;
-    setSendingResultSms(true);
-    const { data, error: sErr } = await supabase.functions.invoke("prpsms-send-combined-result-sms", {
-      body: { test_id: tests[0].id, partner_test_ids: tests.slice(1).map((t) => t.id) },
-    });
-    setSendingResultSms(false);
-    setSmsConfirmOpen(false);
-    if (sErr) {
-      toast.error(`Combined result SMS failed: ${sErr.message}`);
-    } else if (data?.error) {
-      toast.error(`Combined result SMS failed: ${data.error}`);
-    } else if (data?.sent !== undefined) {
-      const parentPart = data.parent_sent || data.parent_failed
-        ? ` · Parents: ${data.parent_sent ?? 0} sent, ${data.parent_failed ?? 0} failed`
-        : "";
-      toast.success(`Combined result SMS: ${data.sent} sent, ${data.failed} failed (of ${data.total})${parentPart}`);
-    } else {
-      toast.success("Combined result SMS dispatched");
+  // The whole send is far too long for one request (~1,500 messages), so it runs
+  // in chunks. Safe to stop, retry or restart: the server skips any number that
+  // already got the identical text in the last 24 h, so nobody is texted twice.
+  const sendCombinedResultSms = async (resumeFrom?: { offset: number; totals: ChunkTotals }) => {
+    if (n < MIN_COMBINED_TESTS || smsState === "running") return;
+    smsStopRef.current = false;
+    setSmsState("running");
+    setSmsMessage(null);
+    let offset = resumeFrom?.offset ?? 0;
+    let totals = resumeFrom?.totals ?? emptyTotals();
+    setSmsTotals(totals);
+    setSmsProgress((p) => ({ processed: offset, total: resumeFrom ? p.total : 0 }));
+
+    const fail = (message: string) => {
+      setSmsMessage(message);
+      setSmsState("paused");
+      toast.error(`Combined result SMS paused: ${message}`);
+    };
+
+    while (true) {
+      let data: any = null;
+      for (let attempt = 0; ; attempt++) {
+        const { data: d, error: sErr } = await supabase.functions.invoke("prpsms-send-combined-result-sms", {
+          body: { test_id: tests[0].id, partner_test_ids: tests.slice(1).map((t) => t.id), offset, limit: SMS_CHUNK },
+        });
+        if (!sErr && !d?.error) { data = d; break; }
+        const { message, status } = sErr ? await readFnError(sErr) : { message: String(d.error), status: null };
+        // 4xx (except timeout / rate limit) is a real refusal — retrying cannot help.
+        const retryable = status === null || status >= 500 || status === 408 || status === 429;
+        if (!retryable || attempt >= SMS_MAX_RETRIES) { smsResumeRef.current = { offset, totals }; return fail(message); }
+        await sleep(2000 * (attempt + 1));
+      }
+
+      totals = addTotals(totals, data);
+      offset = Number(data.next_offset ?? offset);
+      setSmsTotals(totals);
+      setSmsProgress({ processed: Math.min(offset, data.total ?? offset), total: data.total ?? 0 });
+      smsResumeRef.current = { offset, totals };
+
+      if (data.done) break;
+      if (!(data.processed > 0)) { return fail("No progress was made on the last batch"); }
+      if (smsStopRef.current) {
+        setSmsMessage("Stopped. Resume continues where it left off.");
+        setSmsState("paused");
+        return;
+      }
     }
+
+    setSmsState("done");
+    const t = totals;
+    const bits = [`${t.sent} sent`, t.failed ? `${t.failed} failed` : null, t.skipped ? `${t.skipped} skipped (no valid number)` : null, t.already_sent ? `${t.already_sent} already sent` : null]
+      .filter(Boolean).join(", ");
+    const parentPart = t.parent_sent || t.parent_failed ? ` · Parents: ${t.parent_sent} sent, ${t.parent_failed} failed` : "";
+    (t.failed || t.parent_failed ? toast.warning : toast.success)(`Combined result SMS: ${bits}${parentPart}`);
   };
+  const closeSmsDialog = () => {
+    if (smsState === "running") return;
+    setSmsConfirmOpen(false);
+    if (smsState === "done") { setSmsState("idle"); smsResumeRef.current = null; }
+  };
+
+  // Don't let a refresh silently abandon a send in progress.
+  useEffect(() => {
+    if (smsState !== "running") return;
+    const h = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", h);
+    return () => window.removeEventListener("beforeunload", h);
+  }, [smsState]);
 
   // ===== Export helpers =====
   const downloadXLSX = async () => {
@@ -478,7 +550,7 @@ const AdminCombinedResultPage = () => {
                 </div>
               </div>
               <button
-                onClick={() => !sendingResultSms && setSmsConfirmOpen(false)}
+                onClick={closeSmsDialog}
                 className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted disabled:opacity-40"
                 disabled={sendingResultSms}
               >
@@ -506,26 +578,84 @@ const AdminCombinedResultPage = () => {
 
               <div className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 text-[11px] text-amber-800">
                 SMS will be delivered via PRPSMS DLT route to both the student and parent number
-                (if registered). Contacts without a mobile number on file will be skipped.
+                (if registered). Contacts without a valid mobile number are skipped and listed below.
+                Large rosters send in batches — keep this page open until it finishes. If it is
+                interrupted you can resume or restart: numbers already texted are never texted twice.
               </div>
+
+              {smsState !== "idle" && (
+                <div className="rounded-lg border border-border bg-card p-3 space-y-2" aria-live="polite">
+                  <div className="flex items-center justify-between text-xs font-semibold text-foreground">
+                    <span>
+                      {smsState === "running" && "Sending…"}
+                      {smsState === "paused" && "Paused"}
+                      {smsState === "done" && "Finished"}
+                    </span>
+                    <span>{smsProgress.processed} / {smsProgress.total || students.length} students</span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      className={`h-full transition-all ${smsState === "paused" ? "bg-amber-500" : "bg-primary"}`}
+                      style={{ width: `${Math.min(100, Math.round((smsProgress.processed / Math.max(1, smsProgress.total || students.length)) * 100))}%` }}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                    <span>Students sent: <b className="text-foreground">{smsTotals.sent}</b></span>
+                    <span>Parents sent: <b className="text-foreground">{smsTotals.parent_sent}</b></span>
+                    <span>Failed: <b className={smsTotals.failed + smsTotals.parent_failed ? "text-destructive" : "text-foreground"}>{smsTotals.failed + smsTotals.parent_failed}</b></span>
+                    <span>Already sent (skipped): <b className="text-foreground">{smsTotals.already_sent}</b></span>
+                    <span className="col-span-2">
+                      No valid number: <b className="text-foreground">{smsTotals.skipped}</b>
+                      {smsTotals.skipped > 0 && (
+                        <> (no profile {smsTotals.skipped_reasons.no_profile} · no phone {smsTotals.skipped_reasons.no_phone} · invalid {smsTotals.skipped_reasons.invalid_phone})</>
+                      )}
+                    </span>
+                  </div>
+                  {smsMessage && <p className="text-[11px] font-semibold text-amber-700">{smsMessage}</p>}
+                  {smsTotals.errors.length > 0 && (
+                    <p className="text-[11px] text-destructive break-words">Provider said: {smsTotals.errors.join(" · ")}</p>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 p-4 border-t border-border bg-muted/20 rounded-b-2xl">
-              <button
-                onClick={() => setSmsConfirmOpen(false)}
-                disabled={sendingResultSms}
-                className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-muted disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={sendCombinedResultSms}
-                disabled={sendingResultSms}
-                className="rounded-lg bg-primary px-3 py-1.5 text-xs font-bold text-primary-foreground hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
-              >
-                {sendingResultSms && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Send to {students.length} student{students.length === 1 ? "" : "s"}
-              </button>
+              {smsState === "running" ? (
+                <button
+                  onClick={() => { smsStopRef.current = true; setSmsMessage("Stopping after the current batch…"); }}
+                  className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-muted"
+                >
+                  Stop after this batch
+                </button>
+              ) : (
+                <button
+                  onClick={closeSmsDialog}
+                  className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-muted"
+                >
+                  {smsState === "done" ? "Close" : "Cancel"}
+                </button>
+              )}
+              {smsState === "paused" && smsResumeRef.current && (
+                <button
+                  onClick={() => sendCombinedResultSms(smsResumeRef.current ?? undefined)}
+                  className="rounded-lg bg-primary px-3 py-1.5 text-xs font-bold text-primary-foreground hover:opacity-90 inline-flex items-center gap-1.5"
+                >
+                  Resume from {smsResumeRef.current.offset}
+                </button>
+              )}
+              {(smsState === "idle" || smsState === "paused") && (
+                <button
+                  onClick={() => sendCombinedResultSms()}
+                  className="rounded-lg bg-primary/90 px-3 py-1.5 text-xs font-bold text-primary-foreground hover:opacity-90 inline-flex items-center gap-1.5"
+                >
+                  {smsState === "paused" ? "Restart from beginning" : `Send to ${students.length} student${students.length === 1 ? "" : "s"}`}
+                </button>
+              )}
+              {smsState === "running" && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Sending…
+                </span>
+              )}
             </div>
           </div>
         </div>

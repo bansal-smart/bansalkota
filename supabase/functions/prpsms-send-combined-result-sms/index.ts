@@ -1,10 +1,27 @@
 // Sends the "Result" DLT template with a combined-paper breakdown (all selected
-// papers summed per subject) to every student on any paper's roster. Mirrors
-// prpsms-send-result-sms. The roster merge, totals and combined rank all come
-// from the admin_combined_result_sheet RPC — the exact data the combined result
-// page shows — so the SMS list can never drift from the screen.
+// papers summed per subject) to every student on any paper's roster.
+//
+// A real roster is ~1,500 messages (~35 min at the provider's pace) and an edge
+// request is capped (150 s idle timeout / 400 s wall clock), so the send is
+// CHUNKED and RESUMABLE: the page calls this function repeatedly with
+// { offset, limit } until `done`. Each call handles `limit` students (and their
+// parents) in a stable order. Re-sending a chunk is safe: a number that already
+// got the identical text in the last 24 h is skipped, never texted twice.
+//
+// Roster, per-paper marks, combined rank and totals come from the
+// admin_combined_result_sheet RPC — the exact data the page shows.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { prpsmsSend, renderTemplate, toDestNumber } from "../_shared/prpsms.ts";
+import {
+  clampChunk,
+  clampOffset,
+  contiguousDone,
+  dedupKey,
+  emptyTotals,
+  runPool,
+  stableOrder,
+  type SkipReason,
+} from "../_shared/combinedSms.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -16,10 +33,17 @@ const MIN_TESTS = 2;
 const MAX_TESTS = 10;
 const PAGE_SIZE = 1000; // PostgREST default max rows per request
 const MAX_PAGES = 50;
-const PROFILE_CHUNK = 150; // keeps the .in() filter well inside URL limits
+const IN_CHUNK = 100; // keeps .in() filters well inside URL limits
+const SEND_CONCURRENCY = 4; // gentle on the SMS provider
+const TIME_BUDGET_MS = 100_000; // stop taking new students well before the 150 s idle timeout
+const LEGACY_TIME_BUDGET_MS = 120_000; // one-shot callers (old page) get a bit longer, still < 150 s
+const DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // A "Result" template variable is a short DLT slot; keep the joined title sane.
 const TEST_NAME_MAX = 60;
+const PURPOSE_STUDENT = "combined_result_release";
+const PURPOSE_PARENT = "combined_result_release_parent";
+const PURPOSE_SKIPPED = "combined_result_release_skipped";
 
 type PerTest = {
   status?: string;
@@ -60,11 +84,15 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
+  const startedAt = Date.now();
   try {
     const body = await req.json().catch(() => ({})) as {
       test_id?: string;
       partner_test_id?: string;
       partner_test_ids?: string[];
+      offset?: number;
+      limit?: number;
+      dry_run?: boolean;
     };
 
     // Accept the old single-partner shape and the new list. Order = paper order.
@@ -83,6 +111,14 @@ Deno.serve(async (req) => {
     if (testIds.length > MAX_TESTS) {
       return json({ error: `At most ${MAX_TESTS} tests can be combined` }, 400);
     }
+    // Callers that send neither offset nor limit (the pre-chunking page) get the
+    // old "everything in one go" behaviour, bounded by the time budget so the
+    // request still answers instead of dying at the gateway timeout.
+    const legacy = body.offset === undefined && body.limit === undefined;
+    const offset = clampOffset(body.offset);
+    const limit = legacy ? Number.MAX_SAFE_INTEGER : clampChunk(body.limit);
+    const timeBudgetMs = legacy ? LEGACY_TIME_BUDGET_MS : TIME_BUDGET_MS;
+    const dryRun = body.dry_run === true;
 
     const authHeader = req.headers.get("Authorization") ?? "";
     if (!authHeader.startsWith("Bearer ")) return json({ error: "Unauthorized" }, 401);
@@ -101,7 +137,7 @@ Deno.serve(async (req) => {
     if (userErr || !userData.user) return json({ error: "Unauthorized" }, 401);
     const { data: isAllowed, error: roleErr } = await supabaseAsUser.rpc("is_admin_or_super", { _user_id: userData.user.id });
     if (roleErr) throw roleErr;
-    if (!isAllowed) return json({ error: "Forbidden" }, 403);
+    if (!isAllowed) return json({ error: "Forbidden: only admins can send result SMS" }, 403);
 
     const { data: testRows, error: testErr } = await supabase
       .from("tests")
@@ -117,8 +153,8 @@ Deno.serve(async (req) => {
       return json({ error: `Results are not released yet for: ${notReleased.map((t) => t.title).join(", ")}` }, 409);
     }
 
-    // Roster, per-paper marks, combined rank and totals — one source of truth.
-    const rows: CombinedRow[] = [];
+    // Whole roster (cheap: one row per student), then this chunk's slice of it.
+    const all: CombinedRow[] = [];
     for (let page = 0; ; page++) {
       if (page >= MAX_PAGES) throw new Error("Too many students to process in one send");
       const from = page * PAGE_SIZE;
@@ -126,13 +162,22 @@ Deno.serve(async (req) => {
         .range(from, from + PAGE_SIZE - 1);
       if (error) throw error;
       const batch = (data || []) as CombinedRow[];
-      rows.push(...batch);
+      all.push(...batch);
       if (batch.length < PAGE_SIZE) break;
     }
+    const roster = stableOrder(all);
+    const total = roster.length;
 
-    if (rows.length === 0) {
-      return json({ ok: true, sent: 0, failed: 0, total: 0, message: "No students on any roster" });
-    }
+    const totals = emptyTotals();
+    const reply = (processed: number) => {
+      const next = offset + processed;
+      return json({
+        ok: true, dry_run: dryRun, total, offset, processed, next_offset: next, done: next >= total, ...totals,
+      });
+    };
+
+    const chunk = roster.slice(offset, offset + limit);
+    if (chunk.length === 0) return reply(0);
 
     // Per-paper, per-subject max marks. One query per paper so a big question
     // bank never runs into the 1000-row response cap.
@@ -188,86 +233,126 @@ Deno.serve(async (req) => {
       return `${dd}/${mm}/${d.getFullYear()}`;
     })();
 
-    const userIds = Array.from(new Set(rows.map((r) => r.user_id).filter(Boolean)));
+    // Phones for this chunk only.
+    const userIds = Array.from(new Set(chunk.map((r) => r.user_id).filter(Boolean)));
     const profMap = new Map<string, any>();
-    for (let i = 0; i < userIds.length; i += PROFILE_CHUNK) {
+    for (let i = 0; i < userIds.length; i += IN_CHUNK) {
       const { data: profiles, error: pErr } = await supabase
         .from("profiles")
         .select("user_id, full_name, phone_e164, phone, parent_phone_e164, parent_phone")
-        .in("user_id", userIds.slice(i, i + PROFILE_CHUNK));
+        .in("user_id", userIds.slice(i, i + IN_CHUNK));
       if (pErr) throw pErr;
       (profiles || []).forEach((p: any) => profMap.set(p.user_id, p));
     }
 
-    let sent = 0;
-    let failed = 0;
-    let absentSent = 0;
-    let parentSent = 0;
-    let parentFailed = 0;
-    const errors: string[] = [];
-
-    for (const m of rows) {
-      const profile = profMap.get(m.user_id);
-      if (!profile) { failed++; continue; }
-      const phoneRaw = profile.phone_e164 || profile.phone;
-      if (!phoneRaw) { failed++; continue; }
-      let dest: string;
-      try { dest = toDestNumber(phoneRaw); } catch { failed++; continue; }
-
-      const name = m.full_name || profile.full_name || "Student";
-      const isAbsent = num(m.max_marks) === 0;
-      const resultField = buildResultField(m);
-
-      const vars = { name, test_name: testName, date: dateStr, result: resultField };
+    // Resolve every destination up front so we can look up what was already sent.
+    type Plan = {
+      row: CombinedRow;
+      name: string;
+      vars: Record<string, string>;
+      smsBody: string;
+      studentDest: string | null;
+      parentDest: string | null;
+      skip: { reason: SkipReason; raw: string } | null;
+    };
+    const plans: Plan[] = chunk.map((row) => {
+      const profile = profMap.get(row.user_id);
+      const name = row.full_name || profile?.full_name || "Student";
+      const vars = { name, test_name: testName, date: dateStr, result: buildResultField(row) };
       const smsBody = renderTemplate("Result", vars);
+      let studentDest: string | null = null;
+      let skip: Plan["skip"] = null;
+      const phoneRaw = profile ? (profile.phone_e164 || profile.phone) : null;
+      if (!profile) skip = { reason: "no_profile", raw: "" };
+      else if (!phoneRaw) skip = { reason: "no_phone", raw: "" };
+      else {
+        try { studentDest = toDestNumber(phoneRaw); } catch { skip = { reason: "invalid_phone", raw: String(phoneRaw) }; }
+      }
+      let parentDest: string | null = null;
+      const parentRaw = profile ? (profile.parent_phone_e164 || profile.parent_phone) : null;
+      if (parentRaw) {
+        try { parentDest = toDestNumber(parentRaw); } catch { parentDest = null; }
+        if (parentDest && parentDest === studentDest) parentDest = null;
+      }
+      return { row, name, vars, smsBody, studentDest, parentDest, skip };
+    });
 
-      const res = await prpsmsSend({ to: dest, body: smsBody });
+    // What has already been sent (same number + same text, last 24 h)?
+    const alreadySent = new Set<string>();
+    const dests = Array.from(new Set(plans.flatMap((p) => [p.studentDest, p.parentDest]).filter(Boolean) as string[]))
+      .map((d) => `+91${d}`);
+    const since = new Date(Date.now() - DEDUPE_WINDOW_MS).toISOString();
+    for (let i = 0; i < dests.length; i += IN_CHUNK) {
+      const { data: logged, error: lErr } = await supabase
+        .from("sms_send_log")
+        .select("to_phone, rendered_body")
+        .in("purpose", [PURPOSE_STUDENT, PURPOSE_PARENT])
+        .eq("status", "sent")
+        .gte("created_at", since)
+        .in("to_phone", dests.slice(i, i + IN_CHUNK));
+      if (lErr) throw lErr;
+      (logged || []).forEach((l: any) => alreadySent.add(dedupKey(l.to_phone, l.rendered_body ?? "")));
+    }
+
+    const sendOne = async (dest: string, plan: Plan, purpose: string, isParent: boolean) => {
+      const to = `+91${dest}`;
+      if (alreadySent.has(dedupKey(to, plan.smsBody))) { totals.already_sent++; return; }
+      if (dryRun) {
+        if (isParent) totals.parent_sent++; else { totals.sent++; if (num(plan.row.max_marks) === 0) totals.absent_sent++; }
+        return;
+      }
+      const res = await prpsmsSend({ to: dest, body: plan.smsBody });
       await supabase.from("sms_send_log").insert({
-        to_phone: `+91${dest}`,
+        to_phone: to,
         template_name: "Result",
-        vars,
-        purpose: "combined_result_release",
-        rendered_body: smsBody,
+        vars: plan.vars,
+        purpose,
+        rendered_body: plan.smsBody,
         status: res.ok ? "sent" : "failed",
         provider_msg_id: res.msg_id ?? null,
         error_message: res.ok ? null : res.error,
         sent_by: userData.user.id,
       });
       if (res.ok) {
-        sent++;
-        if (isAbsent) absentSent++;
+        if (isParent) totals.parent_sent++;
+        else { totals.sent++; if (num(plan.row.max_marks) === 0) totals.absent_sent++; }
       } else {
-        failed++;
-        if (errors.length < 5 && res.error) errors.push(res.error);
+        if (isParent) totals.parent_failed++; else totals.failed++;
+        if (totals.errors.length < 5 && res.error) totals.errors.push(isParent ? `parent: ${res.error}` : res.error);
       }
+    };
 
-      const parentRaw = profile.parent_phone_e164 || profile.parent_phone;
-      if (parentRaw) {
-        let parentDest: string | null = null;
-        try { parentDest = toDestNumber(parentRaw); } catch { parentDest = null; }
-        if (parentDest && parentDest !== dest) {
-          const pRes = await prpsmsSend({ to: parentDest, body: smsBody });
-          await supabase.from("sms_send_log").insert({
-            to_phone: `+91${parentDest}`,
-            template_name: "Result",
-            vars,
-            purpose: "combined_result_release_parent",
-            rendered_body: smsBody,
-            status: pRes.ok ? "sent" : "failed",
-            provider_msg_id: pRes.msg_id ?? null,
-            error_message: pRes.ok ? null : pRes.error,
-            sent_by: userData.user.id,
-          });
-          if (pRes.ok) parentSent++;
-          else {
-            parentFailed++;
-            if (errors.length < 5 && pRes.error) errors.push(`parent: ${pRes.error}`);
+    const done = await runPool(
+      plans,
+      SEND_CONCURRENCY,
+      async (plan) => {
+        if (plan.skip) {
+          totals.skipped++;
+          totals.skipped_reasons[plan.skip.reason]++;
+          if (!dryRun) {
+            await supabase.from("sms_send_log").insert({
+              to_phone: plan.skip.raw || "(none)",
+              template_name: "Result",
+              vars: plan.vars,
+              purpose: PURPOSE_SKIPPED,
+              rendered_body: plan.smsBody,
+              status: "skipped",
+              error_message: plan.skip.reason,
+              sent_by: userData.user.id,
+            });
           }
+        } else if (plan.studentDest) {
+          await sendOne(plan.studentDest, plan, PURPOSE_STUDENT, false);
         }
-      }
-    }
+        // A parent still gets the result even if the student's own number is missing.
+        if (plan.parentDest) await sendOne(plan.parentDest, plan, PURPOSE_PARENT, true);
+      },
+      () => Date.now() - startedAt > timeBudgetMs,
+    );
 
-    return json({ ok: true, sent, failed, total: rows.length, absent_sent: absentSent, parent_sent: parentSent, parent_failed: parentFailed, errors });
+    // Only the leading finished students count as processed; anything finished
+    // beyond a gap is redone next call and is harmless thanks to the dedupe above.
+    return reply(contiguousDone(done));
   } catch (e) {
     return json({ error: (e as Error).message ?? "Unexpected error" }, 500);
   }
