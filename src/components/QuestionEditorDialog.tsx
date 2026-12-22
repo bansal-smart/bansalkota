@@ -4,6 +4,8 @@ import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/context/AuthContext";
 import type { BankQuestion } from "@/hooks/useQuestionBank";
+import { extractImageRefs, fingerprintQuestion } from "@/lib/questionFingerprint";
+import { hashImageUrls, insertBankRows, lookupBankDuplicates, updateBankRow } from "@/lib/bankDuplicates";
 
 // Limits keep payload small and prevent broken markdown from blowing up KaTeX.
 const MAX_TEXT = 4000;
@@ -240,9 +242,35 @@ const QuestionEditorDialog = ({ open, onClose, onSaved, initial, centreId }: Pro
     setSaving(true);
 
     try {
+      // Fingerprint with pictures compared by content (most bank questions are
+      // a single cropped image), then warn — never block — on a duplicate.
+      const imageRefs = [
+        ...extractImageRefs(payload.question_text),
+        ...(payload.options as { text: string }[]).flatMap((o) => extractImageRefs(o.text)),
+        ...(payload.question_image_url ? [payload.question_image_url as string] : []),
+      ];
+      const imageHashes = imageRefs.length ? await hashImageUrls(imageRefs) : new Map<string, string>();
+      const next = fingerprintQuestion(payload, { resolveImage: (ref) => imageHashes.get(ref) });
+      payload.content_hash = next.contentHash;
+      payload.stem_hash = next.stemHash;
+      // Editing without touching the question itself does not re-ask.
+      const unchanged =
+        !!initial &&
+        initial.question_text === payload.question_text &&
+        (initial.question_image_url ?? null) === (payload.question_image_url ?? null) &&
+        JSON.stringify(initial.options ?? []) === JSON.stringify(payload.options);
+      if (!unchanged) {
+        const lookup = await lookupBankDuplicates([next], { excludeIds: initial ? [initial.id] : [] });
+        const twin = lookup.byContent.get(next.contentHash)?.[0];
+        if (twin) {
+          const where = [twin.subject, twin.class_level && `Class ${twin.class_level}`, twin.topic].filter(Boolean).join(" · ");
+          if (!window.confirm(`This question is already in the Question Bank${where ? ` (${where})` : ""}.\n\nSave it anyway?`)) return;
+        }
+      }
+
       const res = initial
-        ? await supabase.from("question_bank").update(payload).eq("id", initial.id)
-        : await supabase.from("question_bank").insert({ ...payload, created_by: user.id, centre_id: centreId ?? null });
+        ? await updateBankRow(initial.id, payload)
+        : await insertBankRows([{ ...payload, created_by: user.id, centre_id: centreId ?? null }]);
       if (res.error) {
         toast.error(res.error.message);
         return;

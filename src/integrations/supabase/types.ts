@@ -3449,6 +3449,8 @@ export type Database = {
           source_filename: string | null
           stream: string | null
           subtopic: string | null
+          content_hash: string | null
+          stem_hash: string | null
           subject: string
           tags: string[]
           test_type: string | null
@@ -3483,6 +3485,8 @@ export type Database = {
           source_filename?: string | null
           stream?: string | null
           subtopic?: string | null
+          content_hash?: string | null
+          stem_hash?: string | null
           subject: string
           tags?: string[]
           test_type?: string | null
@@ -3517,6 +3521,8 @@ export type Database = {
           source_filename?: string | null
           stream?: string | null
           subtopic?: string | null
+          content_hash?: string | null
+          stem_hash?: string | null
           subject?: string
           tags?: string[]
           test_type?: string | null
@@ -5741,6 +5747,14 @@ export type Database = {
       }
     }
     Functions: {
+      set_signup_approval: {
+        Args: { _approve: boolean; _user_ids: string[] }
+        Returns: number
+      }
+      set_question_fingerprints: {
+        Args: { _rows: Json }
+        Returns: number
+      }
       _backfill_subject_metadata_for_attempt: {
         Args: { _attempt_id: string }
         Returns: undefined
@@ -6169,10 +6183,6 @@ export type Database = {
       slugify_text: { Args: { input: string }; Returns: string }
       submit_test_attempt: { Args: { _attempt_id: string }; Returns: Json }
       test_results_released: { Args: { _test_id: string }; Returns: boolean }
-      set_signup_approval: {
-        Args: { _approve: boolean; _user_ids: string[] }
-        Returns: number
-      }
       upcoming_live_class_reminders: {
         Args: { _lookahead_minutes?: number }
         Returns: {

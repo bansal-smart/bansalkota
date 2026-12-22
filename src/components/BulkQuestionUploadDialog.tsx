@@ -3,6 +3,8 @@ import { Upload, Download, X, FileText, CheckCircle2, AlertCircle, Loader2, Arro
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
+import { fingerprintQuestion } from "@/lib/questionFingerprint";
+import { insertBankRows, lookupBankDuplicates, updateBankRow } from "@/lib/bankDuplicates";
 
 export type BulkUploadMode = "question_bank" | "compete";
 
@@ -299,7 +301,7 @@ const BulkQuestionUploadDialog = ({ open, onClose, onUploaded, mode = "question_
   const [updatedCount, setUpdatedCount] = useState(0);
   const [skippedCount, setSkippedCount] = useState(0);
   const [insertErrors, setInsertErrors] = useState<RowError[]>([]);
-  const [duplicateMode, setDuplicateMode] = useState<DuplicateMode>("insert");
+  const [duplicateMode, setDuplicateMode] = useState<DuplicateMode>("skip");
   const [previewSearch, setPreviewSearch] = useState("");
   const [previewPage, setPreviewPage] = useState(1);
 
@@ -440,64 +442,85 @@ const BulkQuestionUploadDialog = ({ open, onClose, onUploaded, mode = "question_
     let skipped = 0;
     const insErrors: RowError[] = [];
 
+    // Duplicate key. Question bank: the shared content fingerprint (stem +
+    // options, LaTeX-insensitive). Compete questions have no fingerprint
+    // column, so they keep the subject + normalised-text key.
+    const isBank = mode !== "compete";
+    const keyOf = (row: ParsedQuestion) =>
+      isBank
+        ? fingerprintQuestion(toQbPayload(row)).contentHash
+        : `${row.subject}::${normalizeText(row.question_text)}`;
+    const keys = parsed.map(keyOf);
+
     const existing = new Map<string, string>();
     if (duplicateMode !== "insert") {
-      const subjects = Array.from(new Set(parsed.map((p) => p.subject)));
-      const { data: existingRows, error: fetchErr } = await (supabase as any)
-        .from(tableName)
-        .select("id, subject, question_text")
-        .in("subject", subjects);
-      if (fetchErr) {
-        toast.error(`Couldn't check duplicates: ${fetchErr.message}`);
-        setStep("preview");
-        return;
-      }
-      for (const r of existingRows ?? []) {
-        existing.set(`${r.subject}::${normalizeText(r.question_text)}`, r.id);
+      if (isBank) {
+        const lookup = await lookupBankDuplicates(parsed.map((row) => fingerprintQuestion(toQbPayload(row))));
+        if (lookup.error) {
+          toast.error(`${lookup.error} Choose "Insert anyway" to import without the check.`);
+          setStep("preview");
+          return;
+        }
+        for (const [hash, matches] of lookup.byContent) existing.set(hash, matches[0].id);
+      } else {
+        const subjects = Array.from(new Set(parsed.map((p) => p.subject)));
+        const { data: existingRows, error: fetchErr } = await (supabase as any)
+          .from(tableName)
+          .select("id, subject, question_text")
+          .in("subject", subjects);
+        if (fetchErr) {
+          toast.error(`Couldn't check duplicates: ${fetchErr.message}`);
+          setStep("preview");
+          return;
+        }
+        for (const r of existingRows ?? []) {
+          existing.set(`${r.subject}::${normalizeText(r.question_text)}`, r.id);
+        }
       }
     }
+    /** Keys inserted by this upload — a row repeated later in the file is a duplicate too. */
+    const seenInFile = new Set<string>();
 
     for (let i = 0; i < parsed.length; i += BATCH) {
       const chunk = parsed.slice(i, i + BATCH);
 
-      const toInsert: ParsedQuestion[] = [];
+      const toInsert: { row: ParsedQuestion; key: string }[] = [];
       const toUpdate: { id: string; row: ParsedQuestion; index: number }[] = [];
 
       chunk.forEach((row, idx) => {
-        const key = `${row.subject}::${normalizeText(row.question_text)}`;
+        const key = keys[i + idx];
         const existingId = existing.get(key);
-        if (!existingId || duplicateMode === "insert") {
-          toInsert.push(row);
-        } else if (duplicateMode === "skip") {
+        if (duplicateMode === "insert") {
+          toInsert.push({ row, key });
+        } else if (existingId) {
+          if (duplicateMode === "skip") skipped += 1;
+          else toUpdate.push({ id: existingId, row, index: idx });
+        } else if (seenInFile.has(key)) {
           skipped += 1;
-        } else if (duplicateMode === "upsert") {
-          toUpdate.push({ id: existingId, row, index: idx });
+        } else {
+          seenInFile.add(key);
+          toInsert.push({ row, key });
         }
       });
 
       if (toInsert.length) {
-        const payloads = toInsert.map(buildPayload);
-        const { data: insertedRows, error } = await (supabase as any)
-          .from(tableName)
-          .insert(payloads as any)
-          .select("id, subject, question_text");
+        const payloads = toInsert.map((t) => buildPayload(t.row));
+        const { error } = isBank
+          ? await insertBankRows(payloads)
+          : await (supabase as any).from(tableName).insert(payloads as any);
         if (error) {
           for (let j = 0; j < toInsert.length; j++) {
             insErrors.push({ row: i + j + 2, message: `Insert failed: ${error.message}`, raw: [] });
           }
         } else {
           inserted += toInsert.length;
-          for (const r of insertedRows ?? []) {
-            existing.set(`${r.subject}::${normalizeText(r.question_text)}`, r.id);
-          }
         }
       }
 
       for (const u of toUpdate) {
-        const { error } = await (supabase as any)
-          .from(tableName)
-          .update(buildPayload(u.row) as any)
-          .eq("id", u.id);
+        const { error } = isBank
+          ? await updateBankRow(u.id, toQbPayload(u.row))
+          : await (supabase as any).from(tableName).update(buildPayload(u.row) as any).eq("id", u.id);
         if (error) {
           insErrors.push({ row: i + u.index + 2, message: `Update failed: ${error.message}`, raw: [] });
         } else {
@@ -781,7 +804,15 @@ const BulkQuestionUploadDialog = ({ open, onClose, onUploaded, mode = "question_
                   ))}
                 </div>
                 <div className="text-[11px] text-muted-foreground mt-2">
-                  Duplicates are detected by matching <strong>subject</strong> + <strong>question text</strong> (case &amp; whitespace-insensitive).
+                  {mode === "compete" ? (
+                    <>Duplicates are detected by matching <strong>subject</strong> + <strong>question text</strong> (case &amp; whitespace-insensitive).</>
+                  ) : (
+                    <>
+                      Duplicates are detected by <strong>question text + options</strong>, ignoring how equations are written (
+                      <code>{"$\\frac{1}{2}$"}</code> = <code>{"${1 \\over 2}$"}</code>), spacing, numbering and option order. Rows repeated
+                      within the file count as duplicates too.
+                    </>
+                  )}
                 </div>
               </div>
             </>

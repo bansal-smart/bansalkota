@@ -9,6 +9,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
+import { dropKnownDuplicates, insertBankRows, withFingerprint } from "@/lib/bankDuplicates";
+import { docxImageResolver } from "@/lib/docxImport/fingerprintDocx";
 import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
 import {
@@ -696,7 +698,8 @@ const DocxCommonImportDialog = ({
           const base = buildRow(q, batchId);
           const baseMarks = DEFAULT_MARKS[q.type];
           const ranged = marksForNumber(q.number, q.type);
-          return {
+          // Images are uploaded by now: fingerprint them by content, not by URL.
+          return withFingerprint({
             created_by: user.id,
             centre_id: centreId ?? null,
             difficulty: "medium",
@@ -709,11 +712,22 @@ const DocxCommonImportDialog = ({
             marks_wrong: ranged.w,
             partial_marking: baseMarks.partial,
             ...base,
-          };
+          }, { resolveImage: docxImageResolver(q.images) });
         });
-        const { error: bankErr } = await supabase.from("question_bank").insert(bankRows as any);
-        if (bankErr) {
-          toast.warning(`Saved to the test, but could not mirror into the Question Bank (${bankErr.message}).`);
+        // Only questions the bank does not already have — re-importing a paper
+        // (or a corrected copy of it) must not add the whole set again.
+        const mirror = await dropKnownDuplicates(bankRows);
+        if (mirror.error) toast.warning(`${mirror.error} Mirroring every question into the bank.`);
+        if (mirror.fresh.length > 0) {
+          const { error: bankErr } = await insertBankRows(mirror.fresh);
+          if (bankErr) {
+            toast.warning(`Saved to the test, but could not mirror into the Question Bank (${bankErr.message}).`);
+          }
+        }
+        if (mirror.skipped > 0) {
+          toast.info(
+            `${mirror.skipped} question${mirror.skipped === 1 ? " was" : "s were"} already in the Question Bank, so ${mirror.skipped === 1 ? "it was" : "they were"} not added again.`,
+          );
         }
 
       } else {
@@ -722,7 +736,8 @@ const DocxCommonImportDialog = ({
           const base = buildRow(q, batchId);
           const baseMarks = DEFAULT_MARKS[q.type];
           const ranged = marksForNumber(q.number, q.type);
-          return {
+          // Images are uploaded by now: fingerprint them by content, not by URL.
+          return withFingerprint({
             created_by: user.id,
             centre_id: centreId ?? null,
             difficulty: "medium",
@@ -735,23 +750,33 @@ const DocxCommonImportDialog = ({
             marks_wrong: ranged.w,
             partial_marking: baseMarks.partial,
             ...base,
-          };
+          }, { resolveImage: docxImageResolver(q.images) });
         });
 
-        insertAttempted = true;
-        const { error: insErr } = await supabase.from("question_bank").insert(rows as any);
-        if (insErr) throw insErr;
-
-        const { count, error: cntErr } = await supabase
-          .from("question_bank")
-          .select("id", { count: "exact", head: true })
-          .eq("import_batch_id", batchId);
-        if (cntErr) throw cntErr;
-        if ((count ?? 0) < rows.length) {
-          throw new Error(`Only ${count ?? 0}/${rows.length} questions were saved (RLS or permission issue).`);
+        const dedup = await dropKnownDuplicates(rows);
+        if (dedup.error) toast.warning(`${dedup.error} Importing every question.`);
+        if (dedup.skipped > 0) {
+          toast.info(
+            `${dedup.skipped} of ${rows.length} question${rows.length === 1 ? " is" : "s are"} already in the Question Bank and ${dedup.skipped === 1 ? "was" : "were"} skipped.`,
+          );
         }
 
-        okCount = rows.length;
+        insertAttempted = true;
+        if (dedup.fresh.length > 0) {
+          const { error: insErr } = await insertBankRows(dedup.fresh);
+          if (insErr) throw insErr;
+
+          const { count, error: cntErr } = await supabase
+            .from("question_bank")
+            .select("id", { count: "exact", head: true })
+            .eq("import_batch_id", batchId);
+          if (cntErr) throw cntErr;
+          if ((count ?? 0) < dedup.fresh.length) {
+            throw new Error(`Only ${count ?? 0}/${dedup.fresh.length} questions were saved (RLS or permission issue).`);
+          }
+        }
+
+        okCount = dedup.fresh.length;
       }
     } catch (err: any) {
       failCount = questions.length;

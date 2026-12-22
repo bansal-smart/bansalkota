@@ -10,6 +10,7 @@ import {
   Search,
   ChevronLeft,
   ChevronRight,
+  Copy,
 } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
@@ -26,6 +27,16 @@ import {
   firstImageForSlot,
 } from "@/lib/docxImport/uploadImages";
 import { validateQuestion, summarize, type QuestionIssue } from "@/lib/docxImport/validate";
+import type { Fingerprint } from "@/lib/questionFingerprint";
+import { docxImageResolver, fingerprintParsedQuestion } from "@/lib/docxImport/fingerprintDocx";
+import {
+  classifyDuplicates,
+  insertBankRows,
+  lookupBankDuplicates,
+  withFingerprint,
+  type DuplicateInfo,
+  type DuplicateLookup,
+} from "@/lib/bankDuplicates";
 import { streamFromExamPattern } from "@/lib/examPattern";
 import { syncTestStats } from "@/lib/tests/syncTestStats";
 import MasterImportInstructions from "@/components/MasterImportInstructions";
@@ -66,13 +77,15 @@ type Props = {
 };
 
 type Step = "upload" | "preview" | "uploading" | "saving" | "done";
-type Filter = "all" | "attention" | "unreviewed";
+type Filter = "all" | "attention" | "unreviewed" | "duplicates";
 
 type TestRow = { id: string; title: string; slug: string };
 
 const PAGE_SIZE = 10;
 let uidSeq = 0;
 const newUid = () => `imp-${Date.now().toString(36)}-${uidSeq++}`;
+
+const fingerprintItem = (q: ParsedDocxQuestion): Fingerprint => fingerprintParsedQuestion(q);
 
 const DocxBulkImportDialog = ({
   open,
@@ -121,6 +134,14 @@ const DocxBulkImportDialog = ({
   const [page, setPage] = useState(0);
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [importedSkipped, setImportedSkipped] = useState(0);
+  // Duplicate check against the Question Bank
+  const [dupLookup, setDupLookup] = useState<DuplicateLookup | null>(null);
+  const [dupChecking, setDupChecking] = useState(false);
+  /** Admin's per-question choice; absent = default (skip exact / in-file, keep similar). */
+  const [skipOverride, setSkipOverride] = useState<Record<string, boolean>>({});
+  const [dupPopup, setDupPopup] = useState(false);
+  const dupPopupShown = useRef(false);
 
   // JEE Main uses a uniform 4/-1 scheme for every question type — otherwise
   // numerical/integer questions default to no negative marking below.
@@ -226,6 +247,85 @@ const DocxBulkImportDialog = ({
     return v;
   }, []);
 
+  // Fingerprints, cached per question object so an edit only re-hashes that question.
+  const fpCache = useRef(new WeakMap<ParsedDocxQuestion, Fingerprint>());
+  const fps = useMemo(
+    () =>
+      questions.map((q) => {
+        let f = fpCache.current.get(q);
+        if (!f) {
+          f = fingerprintItem(q);
+          fpCache.current.set(q, f);
+        }
+        return f;
+      }),
+    [questions],
+  );
+  // Only re-query when the set of hashes changes (an edit that changes content,
+  // not a reviewed-tick or a removal of a question that matched nothing).
+  const hashKey = useMemo(() => [...new Set(fps.flatMap((f) => [f.contentHash, f.stemHash]))].sort().join(","), [fps]);
+  const fpsRef = useRef(fps);
+  fpsRef.current = fps;
+
+  useEffect(() => {
+    if (step !== "preview" || !hashKey) return;
+    let cancelled = false;
+    setDupChecking(true);
+    const t = window.setTimeout(() => {
+      void lookupBankDuplicates(fpsRef.current).then((res) => {
+        if (cancelled) return;
+        setDupLookup(res);
+        setDupChecking(false);
+      });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [step, hashKey]);
+
+  const dupInfos = useMemo(() => classifyDuplicates(fps, dupLookup), [fps, dupLookup]);
+  const dupByUid = useMemo(() => {
+    const m = new Map<string, DuplicateInfo>();
+    questions.forEach((q, i) => {
+      const d = dupInfos[i];
+      if (d) m.set(q.uid, d);
+    });
+    return m;
+  }, [questions, dupInfos]);
+  const isSkipped = useCallback(
+    (uid: string) => {
+      const d = dupByUid.get(uid);
+      if (!d) return false;
+      return skipOverride[uid] ?? d.kind !== "similar";
+    },
+    [dupByUid, skipOverride],
+  );
+  const setSkip = useCallback((uid: string, skip: boolean) => setSkipOverride((prev) => ({ ...prev, [uid]: skip })), []);
+
+  const dupStats = useMemo(() => {
+    let exact = 0;
+    let inFile = 0;
+    let similar = 0;
+    let skipped = 0;
+    for (const q of questions) {
+      const d = dupByUid.get(q.uid);
+      if (!d) continue;
+      if (d.kind === "exact") exact += 1;
+      else if (d.kind === "in-file") inFile += 1;
+      else similar += 1;
+      if (isSkipped(q.uid)) skipped += 1;
+    }
+    return { exact, inFile, similar, skipped, total: exact + inFile + similar };
+  }, [questions, dupByUid, isSkipped]);
+
+  // Pop up once per file, as soon as the first check comes back with matches.
+  useEffect(() => {
+    if (!dupLookup || dupLookup.error || dupPopupShown.current || step !== "preview") return;
+    dupPopupShown.current = true;
+    if (dupStats.total > 0) setDupPopup(true);
+  }, [dupLookup, dupStats.total, step]);
+
   const stats = useMemo(() => {
     let blocking = 0;
     let errors = 0;
@@ -244,8 +344,9 @@ const DocxBulkImportDialog = ({
   const visible = useMemo(() => {
     if (filter === "attention") return questions.filter((q) => issuesFor(q).length > 0);
     if (filter === "unreviewed") return questions.filter((q) => !reviewed.has(q.uid));
+    if (filter === "duplicates") return questions.filter((q) => dupByUid.has(q.uid));
     return questions;
-  }, [questions, filter, reviewed, issuesFor]);
+  }, [questions, filter, reviewed, issuesFor, dupByUid]);
 
   const pageCount = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount - 1);
@@ -272,6 +373,12 @@ const DocxBulkImportDialog = ({
     setPage(0);
     setEditingUid(null);
     setConfirmOpen(false);
+    setDupLookup(null);
+    setDupChecking(false);
+    setSkipOverride({});
+    setDupPopup(false);
+    setImportedSkipped(0);
+    dupPopupShown.current = false;
     revokeImageUrls();
     // keep the filters the admin just chose: re-uploading a fixed file is the common case
     if (!testId) setSelectedTestId(null);
@@ -326,6 +433,10 @@ const DocxBulkImportDialog = ({
         setStep("upload");
         return;
       }
+      setDupLookup(null);
+      setSkipOverride({});
+      setDupPopup(false);
+      dupPopupShown.current = false;
       setQuestions(result.questions.map((q) => ({ ...q, uid: newUid() })));
       setWarnings(result.warnings);
       setDetectedOptionStyle(result.detectedOptionStyle);
@@ -445,6 +556,21 @@ const DocxBulkImportDialog = ({
     }
     setConfirmOpen(false);
 
+    // Duplicates: a skipped question never gets a second bank copy. When it is
+    // also being pushed into a test it still goes into the test (the test needs
+    // it) — unless it is repeated inside this very file.
+    const bankQs = questions.filter((q) => !isSkipped(q.uid));
+    const testQs = wantPushToTest
+      ? questions.filter((q) => !(isSkipped(q.uid) && dupByUid.get(q.uid)?.kind === "in-file"))
+      : [];
+    const savedSet = new Set<ImportItem>([...bankQs, ...testQs]);
+    const savedQs = questions.filter((q) => savedSet.has(q));
+    const skippedForBank = questions.length - bankQs.length;
+    if (savedQs.length === 0) {
+      toast.info("Every question is already in the Question Bank — nothing to import.");
+      return;
+    }
+
     // 1. Create batch row (the bank import is the canonical batch; if we also
     // push to a test we tag the batch as target_type='test'+target_id for the
     // undo flow).
@@ -457,8 +583,8 @@ const DocxBulkImportDialog = ({
         target_type: targetType,
         target_id: wantPushToTest ? selectedTestId : null,
         filename: fileName,
-        question_count: questions.length,
-        image_count: questions.reduce((s, q) => s + q.images.length, 0),
+        question_count: savedQs.length,
+        image_count: savedQs.reduce((s, q) => s + q.images.length, 0),
         status: "in_progress",
       })
       .select("id")
@@ -472,8 +598,8 @@ const DocxBulkImportDialog = ({
     const batchId = batch.id as string;
 
     // 2. Upload all images
-    setImgProgress({ done: 0, total: questions.reduce((s, q) => s + q.images.length, 0) });
-    const { failed } = await uploadParsedImages(batchId, questions, (done, total) => setImgProgress({ done, total }));
+    setImgProgress({ done: 0, total: savedQs.reduce((s, q) => s + q.images.length, 0) });
+    const { failed } = await uploadParsedImages(batchId, savedQs, (done, total) => setImgProgress({ done, total }));
     if (failed > 0) {
       toast.warning(`${failed} image${failed === 1 ? "" : "s"} failed to upload — questions will be saved without them.`);
     }
@@ -485,44 +611,43 @@ const DocxBulkImportDialog = ({
     const tags = parseTags(setup.tags);
     const optionStyleToSave = optionStyle;
 
-    // 3a. Always write to question_bank
-    const makeBankRows = (withSubtopic: boolean) =>
-      questions.map((q) => {
-        const base = buildBaseRow(q, batchId);
-        const subtopic = (q.subtopic || setup.subtopic).trim();
-        return {
-          created_by: user.id,
-          centre_id: centreId ?? null,
-          difficulty: q.difficulty ?? setup.difficulty,
-          class_level: setup.classLevel || null,
-          stream: setup.stream || null,
-          test_type: setup.testType || null,
-          is_public: true,
-          ...marksFor(q),
-          tags,
-          partial_marking: q.type === "mcq-multi",
-          // only sent when there is something to save, so imports keep working
-          // on a database that has not had the subtopic migration applied yet
-          ...(withSubtopic && subtopic ? { subtopic } : {}),
-          ...base,
-        };
-      });
+    // 3a. Write to question_bank (fingerprinted; duplicates the admin skipped are left out)
+    const bankRows = bankQs.map((q) => {
+      const base = buildBaseRow(q, batchId);
+      const subtopic = (q.subtopic || setup.subtopic).trim();
+      // Images are uploaded by now: fingerprint them by content, not by URL.
+      return withFingerprint({
+        created_by: user.id,
+        centre_id: centreId ?? null,
+        difficulty: q.difficulty ?? setup.difficulty,
+        class_level: setup.classLevel || null,
+        stream: setup.stream || null,
+        test_type: setup.testType || null,
+        is_public: true,
+        ...marksFor(q),
+        tags,
+        partial_marking: q.type === "mcq-multi",
+        ...(subtopic ? { subtopic } : {}),
+        ...base,
+      }, { resolveImage: docxImageResolver(q.images) });
+    });
 
-    let { error: bankErr } = await supabase.from("question_bank").insert(makeBankRows(true) as never);
-    if (bankErr && /subtopic/i.test(bankErr.message)) {
-      toast.warning("Subtopic could not be saved yet (database update pending). Importing without it.");
-      ({ error: bankErr } = await supabase.from("question_bank").insert(makeBankRows(false) as never));
-    }
-    if (bankErr) {
-      // Don't abort — pushing into the selected test is the primary goal when one is set.
-      if (!wantPushToTest) {
-        failCount = questions.length;
-        toast.error(`Failed to save to question bank: ${bankErr.message}`);
-      } else {
-        toast.warning(`Question bank save failed (${bankErr.message}). Continuing to push into the test.`);
+    if (bankRows.length > 0) {
+      const { error: bankErr, dropped } = await insertBankRows(bankRows);
+      if (dropped.includes("subtopic")) {
+        toast.warning("Subtopic could not be saved yet (database update pending). Imported without it.");
       }
-    } else {
-      okCount = questions.length;
+      if (bankErr) {
+        // Don't abort — pushing into the selected test is the primary goal when one is set.
+        if (!wantPushToTest) {
+          failCount = bankRows.length;
+          toast.error(`Failed to save to question bank: ${bankErr.message}`);
+        } else {
+          toast.warning(`Question bank save failed (${bankErr.message}). Continuing to push into the test.`);
+        }
+      } else {
+        okCount = bankRows.length;
+      }
     }
 
     // 3b. Optionally also insert into a test (independent of bank result)
@@ -535,7 +660,7 @@ const DocxBulkImportDialog = ({
           .order("position", { ascending: false })
           .limit(1);
         const startPos = (existing?.[0]?.position ?? -1) + 1;
-        const testRows = questions.map((q, i) => {
+        const testRows = testQs.map((q, i) => {
           const base = buildBaseRow(q, batchId);
           const numericAns = q.correctAnswer as { value: number } | { min: number; max: number } | null;
           const isRange = !!numericAns && typeof numericAns === "object" && "min" in numericAns;
@@ -572,7 +697,7 @@ const DocxBulkImportDialog = ({
           .eq("id", selectedTestId);
         await syncTestStats(selectedTestId);
       } catch (err: unknown) {
-        failCount = questions.length;
+        failCount = testQs.length;
         await supabase
           .from("question_import_batches")
           .update({ error_log: { errors: [(err as Error)?.message ?? String(err)] } })
@@ -591,6 +716,7 @@ const DocxBulkImportDialog = ({
 
     if (okCount > 0) saveSetup(setup);
     setImported({ ok: okCount, failed: failCount });
+    setImportedSkipped(skippedForBank);
     setStep("done");
     if (okCount > 0) {
       toast.success(`Imported ${okCount} question${okCount === 1 ? "" : "s"}`);
@@ -603,13 +729,22 @@ const DocxBulkImportDialog = ({
       toast.error("Fix the questions marked with errors first.");
       return;
     }
+    if (dupChecking) {
+      toast.info("Still checking the Question Bank for duplicates — one moment.");
+      return;
+    }
     const unreviewed = questions.length - stats.reviewed;
-    if (stats.errors > 0 || stats.warn > 0 || unreviewed > 0) {
+    if (stats.errors > 0 || stats.warn > 0 || unreviewed > 0 || dupStats.skipped > 0) {
       setConfirmOpen(true);
       return;
     }
     void runImport();
   };
+
+  const pushing = !!testId || (alsoPushToTest && !!selectedTestId);
+  const importCount = pushing
+    ? questions.filter((q) => !(isSkipped(q.uid) && dupByUid.get(q.uid)?.kind === "in-file")).length
+    : questions.length - dupStats.skipped;
 
   const filteredTests = tests.filter((t) =>
     !testSearch ? true : t.title.toLowerCase().includes(testSearch.toLowerCase()),
@@ -820,6 +955,15 @@ const DocxBulkImportDialog = ({
                 </div>
               )}
 
+              {dupLookup?.error && (
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-800">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    {dupLookup.error} Questions can still be imported, but they were not checked against the Question Bank.
+                  </span>
+                </div>
+              )}
+
               {/* Summary + filters */}
               <div className="sticky top-0 z-10 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card/95 p-2 backdrop-blur">
                 <span className="text-xs text-muted-foreground">
@@ -827,11 +971,23 @@ const DocxBulkImportDialog = ({
                   <b className={stats.errors ? "text-destructive" : "text-foreground"}>{stats.errors}</b> error
                   {stats.errors === 1 ? "" : "s"} · <b className={stats.warn ? "text-amber-700" : "text-foreground"}>{stats.warn}</b>{" "}
                   warning{stats.warn === 1 ? "" : "s"} · <b className="text-foreground">{stats.reviewed}</b>/{questions.length} reviewed
+                  {" · "}
+                  {dupChecking ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Loader2 className="h-3 w-3 animate-spin" /> checking for duplicates…
+                    </span>
+                  ) : (
+                    <>
+                      <b className={dupStats.total ? "text-red-700" : "text-foreground"}>{dupStats.total}</b> duplicate
+                      {dupStats.total === 1 ? "" : "s"}
+                    </>
+                  )}
                 </span>
                 <div className="ml-auto flex flex-wrap items-center gap-1.5">
                   {chip("all", "All")}
                   {chip("attention", `Needs attention (${stats.attention})`)}
                   {chip("unreviewed", `Not reviewed (${questions.length - stats.reviewed})`)}
+                  {dupStats.total > 0 && chip("duplicates", `Duplicates (${dupStats.total})`)}
                   <button
                     type="button"
                     onClick={() => setReviewed(new Set(questions.map((q) => q.uid)))}
@@ -860,6 +1016,9 @@ const DocxBulkImportDialog = ({
                     onEdit={setEditingUid}
                     onRemove={removeQ}
                     onTypeChange={changeType}
+                    duplicate={dupByUid.get(q.uid) ?? null}
+                    skipped={isSkipped(q.uid)}
+                    onSkipChange={setSkip}
                   />
                 ))}
               </div>
@@ -914,6 +1073,11 @@ const DocxBulkImportDialog = ({
                 {imported.ok} question{imported.ok === 1 ? "" : "s"} imported
               </p>
               {imported.failed > 0 && <p className="mt-1 text-xs text-destructive">{imported.failed} failed</p>}
+              {importedSkipped > 0 && (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {importedSkipped} duplicate{importedSkipped === 1 ? " was" : "s were"} not added again to the Question Bank.
+                </p>
+              )}
               <p className="mt-2 text-xs text-muted-foreground">
                 {testId || alsoPushToTest
                   ? "Questions saved to the bank and pushed into the chosen test."
@@ -938,12 +1102,18 @@ const DocxBulkImportDialog = ({
               >
                 Start over
               </button>
+              {dupStats.skipped > 0 && (
+                <span className="text-[11px] text-muted-foreground">
+                  {dupStats.skipped} duplicate{dupStats.skipped === 1 ? "" : "s"} skipped
+                </span>
+              )}
               <button
                 onClick={handleImportClick}
-                disabled={questions.length === 0 || stats.blocking > 0}
+                disabled={importCount === 0 || stats.blocking > 0 || dupChecking}
                 className="inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground disabled:opacity-50"
               >
-                Import {questions.length} question{questions.length === 1 ? "" : "s"}
+                {dupChecking && <Loader2 className="h-3 w-3 animate-spin" />}
+                Import {importCount} question{importCount === 1 ? "" : "s"}
               </button>
             </>
           )}
@@ -971,8 +1141,16 @@ const DocxBulkImportDialog = ({
       {confirmOpen && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4" role="alertdialog" aria-modal="true" aria-label="Confirm import">
           <div className="w-full max-w-md space-y-3 rounded-2xl border border-border bg-card p-5 shadow-2xl">
-            <h3 className="text-sm font-bold text-foreground">Import {questions.length} questions?</h3>
+            <h3 className="text-sm font-bold text-foreground">
+              Import {importCount} question{importCount === 1 ? "" : "s"}?
+            </h3>
             <ul className="space-y-1 text-xs text-muted-foreground">
+              {dupStats.skipped > 0 && (
+                <li className="text-red-800">
+                  • {dupStats.skipped} duplicate{dupStats.skipped === 1 ? "" : "s"} will not be added to the Question Bank
+                  {pushing ? " (questions already in the bank still go into the test)" : ""}.
+                </li>
+              )}
               {stats.errors > 0 && <li className="text-destructive">• {stats.errors} error(s) remain (e.g. equations that cannot be shown).</li>}
               {stats.warn > 0 && <li className="text-amber-800">• {stats.warn} warning(s) remain.</li>}
               {questions.length - stats.reviewed > 0 && <li>• {questions.length - stats.reviewed} question(s) not marked as reviewed.</li>}
@@ -990,6 +1168,56 @@ const DocxBulkImportDialog = ({
               </button>
               <button onClick={() => void runImport()} className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground">
                 Import anyway
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {dupPopup && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4" role="alertdialog" aria-modal="true" aria-label="Duplicate questions found">
+          <div className="w-full max-w-md space-y-3 rounded-2xl border border-border bg-card p-5 shadow-2xl">
+            <div className="flex items-center gap-2">
+              <div className="rounded-lg bg-red-100 p-2">
+                <Copy className="h-4 w-4 text-red-700" />
+              </div>
+              <h3 className="text-sm font-bold text-foreground">
+                {dupStats.exact > 0
+                  ? `${dupStats.exact} of ${questions.length} question${questions.length === 1 ? "" : "s"} ${dupStats.exact === 1 ? "is" : "are"} already in the Question Bank`
+                  : "Possible duplicates found"}
+              </h3>
+            </div>
+            <ul className="space-y-1 text-xs text-muted-foreground">
+              {dupStats.exact > 0 && <li>• {dupStats.exact} already in the bank (same question and options).</li>}
+              {dupStats.inFile > 0 && <li>• {dupStats.inFile} repeated within this file.</li>}
+              {dupStats.similar > 0 && (
+                <li>• {dupStats.similar} with the same question text but different options — these will be imported unless you skip them.</li>
+              )}
+            </ul>
+            <p className="text-xs text-muted-foreground">
+              Duplicates are skipped by default. You can compare each one with the question already in the bank and choose
+              &ldquo;Import anyway&rdquo;.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => {
+                  setDupPopup(false);
+                  setFilter("duplicates");
+                  setPage(0);
+                }}
+                className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-semibold hover:bg-muted"
+              >
+                Review them
+              </button>
+              <button
+                onClick={() => {
+                  // back to the defaults: skip exact + in-file, keep "similar"
+                  setSkipOverride({});
+                  setDupPopup(false);
+                }}
+                className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground"
+              >
+                Skip duplicates
               </button>
             </div>
           </div>
