@@ -43,9 +43,11 @@ const homeForRole = (role: UserRole | null): string => {
  *   preserving the original destination in router state.
  * - Signed-in users whose role isn't in `allow` are redirected to the home of
  *   their actual role so they're never stranded.
+ * - Students whose signup is still pending (or was rejected) go to
+ *   /pending-approval instead of the student app.
  */
 const ProtectedRoute = ({ allow, loginPath = "/login", fallbackPath }: Props) => {
-  const { session, role, roleReady, loading } = useAuth();
+  const { session, role, roleReady, approvalStatus, loading } = useAuth();
   const location = useLocation();
 
   if (loading || (session && !roleReady)) {
@@ -68,6 +70,14 @@ const ProtectedRoute = ({ allow, loginPath = "/login", fallbackPath }: Props) =>
 
   if (!role || !effectiveAllow.includes(role)) {
     return <Navigate to={fallbackPath ?? homeForRole(role)} replace />;
+  }
+
+  // Self-signups wait for an admin / their centre admin to approve them. Only an
+  // explicit pending/rejected blocks: an unknown status (lookup failed) must not
+  // lock existing students out, and the server grants no course access before
+  // approval anyway.
+  if (role === "student" && (approvalStatus === "pending" || approvalStatus === "rejected")) {
+    return <Navigate to="/pending-approval" replace />;
   }
 
   return <Outlet />;

@@ -3290,6 +3290,9 @@ export type Database = {
       }
       profiles: {
         Row: {
+          approval_decided_at: string | null
+          approval_decided_by: string | null
+          approval_status: string
           avatar_url: string | null
           batch_id: string | null
           batch_label: string | null
@@ -3323,6 +3326,9 @@ export type Database = {
           user_id: string
         }
         Insert: {
+          approval_decided_at?: string | null
+          approval_decided_by?: string | null
+          approval_status?: string
           avatar_url?: string | null
           batch_id?: string | null
           batch_label?: string | null
@@ -3356,6 +3362,9 @@ export type Database = {
           user_id: string
         }
         Update: {
+          approval_decided_at?: string | null
+          approval_decided_by?: string | null
+          approval_status?: string
           avatar_url?: string | null
           batch_id?: string | null
           batch_label?: string | null
@@ -6160,6 +6169,10 @@ export type Database = {
       slugify_text: { Args: { input: string }; Returns: string }
       submit_test_attempt: { Args: { _attempt_id: string }; Returns: Json }
       test_results_released: { Args: { _test_id: string }; Returns: boolean }
+      set_signup_approval: {
+        Args: { _approve: boolean; _user_ids: string[] }
+        Returns: number
+      }
       upcoming_live_class_reminders: {
         Args: { _lookahead_minutes?: number }
         Returns: {

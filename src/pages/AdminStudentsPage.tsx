@@ -13,6 +13,7 @@ import BulkCsvDialog, { type BulkServerResult } from "@/components/BulkCsvDialog
 import TablePagination from "@/components/TablePagination";
 import { TABLE_PAGE_SIZE_ALL } from "@/lib/tablePageSize";
 import { fetchStaffUserIds, supabaseErrorMessage } from "@/lib/studentListQuery";
+import PendingSignupsPanel from "@/components/admin/PendingSignupsPanel";
 
 type StudentRow = {
   user_id: string;
@@ -314,7 +315,8 @@ const AdminStudentsPage = () => {
     const staffIds = new Set(await fetchStaffUserIds());
     const effectiveCentreFilter = isCenterAdmin ? (primaryCenterId || "none") : centreFilter;
 
-    let q = supabase.from("profiles").select("user_id");
+    // Unapproved self-signups live in the Users list until approved.
+    let q = supabase.from("profiles").select("user_id").eq("approval_status", "approved");
     if (isCenterAdmin && primaryCenterId) {
       const centreBatchIds = batches
         .filter((b) => b.centre_id === primaryCenterId)
@@ -562,6 +564,8 @@ const AdminStudentsPage = () => {
           // students. Filtering them in PostgREST avoids a second, oversized
           // user_roles lookup for every profile in the database.
           .not("full_name", "is", null)
+          // Unapproved self-signups live in the Users list until approved.
+          .eq("approval_status", "approved")
           .order("created_at", { ascending: false });
       if (isCenterAdmin && primaryCenterId) {
         const centreBatchIds = batches
@@ -894,6 +898,11 @@ const AdminStudentsPage = () => {
           </button>
         </div>
       </div>
+
+      {/* Centre admins approve self-signups for their centre here (admins use Users → Pending approval). */}
+      {isCenterAdmin && primaryCenterId && (
+        <PendingSignupsPanel centreId={primaryCenterId} onDecided={() => { void load(); }} />
+      )}
 
       <BulkCsvDialog
         open={bulkOpen}

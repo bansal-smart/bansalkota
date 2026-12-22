@@ -1,5 +1,5 @@
 import { useMemo, useState, useCallback } from "react";
-import { Search, UserPlus, Download, X, Loader2, ShieldOff, ShieldCheck, Trash2 } from "lucide-react";
+import { Search, UserPlus, Download, X, Loader2, ShieldOff, ShieldCheck, Trash2, Check, Clock } from "lucide-react";
 import TablePagination from "@/components/TablePagination";
 import { TABLE_PAGE_SIZE_ALL } from "@/lib/tablePageSize";
 import { toast } from "sonner";
@@ -9,6 +9,22 @@ import useDebouncedValue from "@/hooks/useDebouncedValue";
 import { useAdminUsers, type AdminUserRow } from "@/hooks/useAdminUsers";
 import { useConfirm } from "@/components/ConfirmDialog";
 import { extractEdgeFunctionError } from "@/lib/edgeFunctionError";
+import { setSignupApproval, usePendingSignupCount } from "@/lib/signupApproval";
+
+const FILTERS: { key: string; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "pending", label: "Pending approval" },
+  { key: "student", label: "Students" },
+  { key: "center_admin", label: "Center admins" },
+  { key: "admin", label: "Admins" },
+  { key: "rejected", label: "Rejected" },
+];
+
+const approvalTag = (status: AdminUserRow["approval_status"]) => {
+  if (status === "pending") return <span className="text-[9px] font-bold text-amber-600 uppercase">Awaiting approval</span>;
+  if (status === "rejected") return <span className="text-[9px] font-bold text-destructive uppercase">Rejected</span>;
+  return null;
+};
 
 const roleBadge = (role: string) => {
   const styles: Record<string, string> = {
@@ -49,7 +65,7 @@ const ROLE_DESCRIPTIONS: Record<AdminUserRow["role"], string> = {
   center_admin: "Manages the assigned centre panel, centre page content, banners, local enquiries, and offline centre operations.",
   admin: "Manages courses, live classes, students, and content moderation.",
   super_admin: "Highest privilege — everything admin can do, plus revenue, refunds, platform settings and admin account creation.",
-  no_role: "This account has no role assigned yet — likely an incomplete signup. Assign a role below to grant access.",
+  no_role: "This account has no role yet — usually a new signup waiting for approval. Approve it (or assign a role below) to grant access.",
 };
 
 type UserRowProps = {
@@ -98,6 +114,7 @@ const UserListRow = ({
           <div className="min-w-0">
             <p className="font-medium text-foreground truncate">{u.full_name || "Unnamed user"}</p>
             {u.is_suspended && <span className="text-[9px] font-bold text-destructive uppercase">Suspended</span>}
+            {approvalTag(u.approval_status)}
           </div>
         </div>
       </div>
@@ -185,6 +202,8 @@ const AdminUsersPage = () => {
   const [pendingRole, setPendingRole] = useState<AdminUserRow["role"] | null>(null);
   const [savingRole, setSavingRole] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deciding, setDeciding] = useState(false);
+  const { data: pendingCount = 0, refetch: refetchPendingCount } = usePendingSignupCount();
   const { confirm, ConfirmDialog } = useConfirm();
 
   const { rows, total, loading, pageSize: fetchedPageSize, reload } = useAdminUsers(filter, debouncedSearch, page, pageSize);
@@ -213,7 +232,7 @@ const AdminUsersPage = () => {
     if (!ok) return;
     setDeleting(true);
     try {
-      const fn = u.role === "student" ? "manage-student" : "manage-admin";
+      const fn = u.role === "student" || u.role === "no_role" ? "manage-student" : "manage-admin";
       const { data, error } = await supabase.functions.invoke(fn, {
         body: { action: "delete", user_id: u.user_id },
       });
@@ -244,7 +263,41 @@ const AdminUsersPage = () => {
     setPendingRole(null);
     setDrawerUser(null);
     reload();
+    // Granting any role also approves a pending signup (DB trigger).
+    void refetchPendingCount();
   };
+
+  const decideSignups = async (userIds: string[], approve: boolean) => {
+    if (userIds.length === 0) return;
+    if (!approve) {
+      const ok = await confirm({
+        title: userIds.length === 1 ? "Reject this registration?" : `Reject ${userIds.length} registrations?`,
+        description: "They will not get student access. The account is kept and can still be approved later.",
+        confirmLabel: "Reject",
+      });
+      if (!ok) return;
+    }
+    setDeciding(true);
+    try {
+      const n = await setSignupApproval(userIds, approve);
+      if (n === 0) toast.info("Nothing to change — already decided.");
+      else toast.success(approve
+        ? `${n} account${n === 1 ? "" : "s"} approved — now in Students`
+        : `${n} registration${n === 1 ? "" : "s"} rejected`);
+      setSelected([]);
+      setDrawerUser(null);
+      reload();
+      void refetchPendingCount();
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : "Could not update approval");
+    } finally {
+      setDeciding(false);
+    }
+  };
+
+  const selectedAwaiting = rows
+    .filter((r) => selected.includes(r.user_id) && r.approval_status !== "approved")
+    .map((r) => r.user_id);
 
   const sendBulkNotification = async () => {
     if (!bulkBody.trim()) return toast.error("Enter a message");
@@ -286,18 +339,22 @@ const AdminUsersPage = () => {
           />
         </div>
         <div className="flex gap-2 flex-wrap">
-          {["all", "student", "center_admin", "admin"].map((f) => (
+          {FILTERS.map((f) => (
             <button
-              key={f}
+              key={f.key}
               onClick={() => {
-                setFilter(f);
+                setFilter(f.key);
                 setPage(0);
+                setSelected([]);
               }}
-              className={`rounded-lg px-3 py-2 text-xs font-medium capitalize ${
-                filter === f ? "bg-primary text-primary-foreground" : "bg-background border border-border text-muted-foreground"
+              className={`rounded-lg px-3 py-2 text-xs font-medium inline-flex items-center gap-1.5 ${
+                filter === f.key ? "bg-primary text-primary-foreground" : "bg-background border border-border text-muted-foreground"
               }`}
             >
-              {f === "all" ? "All" : `${f}s`}
+              {f.label}
+              {f.key === "pending" && pendingCount > 0 && (
+                <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-bold text-white">{pendingCount}</span>
+              )}
             </button>
           ))}
         </div>
@@ -306,6 +363,24 @@ const AdminUsersPage = () => {
       {selected.length > 0 && (
         <div className="flex items-center gap-2 rounded-lg bg-primary/5 border border-primary/20 p-3 flex-wrap">
           <span className="text-xs font-medium text-foreground">{selected.length} selected</span>
+          {selectedAwaiting.length > 0 && (
+            <>
+              <button
+                onClick={() => decideSignups(selectedAwaiting, true)}
+                disabled={deciding}
+                className="rounded-lg bg-secondary px-3 py-1 text-[10px] font-bold text-secondary-foreground flex items-center gap-1 disabled:opacity-50"
+              >
+                <Check className="h-3 w-3" /> Approve {selectedAwaiting.length}
+              </button>
+              <button
+                onClick={() => decideSignups(selectedAwaiting.filter((id) => rows.find((r) => r.user_id === id)?.approval_status === "pending"), false)}
+                disabled={deciding || !rows.some((r) => selectedAwaiting.includes(r.user_id) && r.approval_status === "pending")}
+                className="rounded-lg bg-background border border-destructive/40 px-3 py-1 text-[10px] font-medium text-destructive disabled:opacity-40"
+              >
+                Reject
+              </button>
+            </>
+          )}
           <button
             onClick={() => exportCsv(rows.filter((r) => selected.includes(r.user_id)))}
             className="rounded-lg bg-background border border-border px-3 py-1 text-[10px] font-medium text-muted-foreground flex items-center gap-1"
@@ -385,6 +460,36 @@ const AdminUsersPage = () => {
                   </div>
                 ))}
               </div>
+
+              {drawerUser.approval_status !== "approved" && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 dark:bg-amber-500/10">
+                  <p className="flex items-center gap-1.5 text-xs font-bold text-amber-800 dark:text-amber-300">
+                    <Clock className="h-3.5 w-3.5" />
+                    {drawerUser.approval_status === "pending" ? "New signup — awaiting approval" : "Registration rejected"}
+                  </p>
+                  <p className="mt-1 text-[11px] text-amber-900/80 dark:text-amber-200/80">
+                    Approving gives student access, enrolls their free class courses and moves them to the Students list.
+                  </p>
+                  <div className="mt-2 flex gap-2">
+                    <button
+                      onClick={() => decideSignups([drawerUser.user_id], true)}
+                      disabled={deciding}
+                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-secondary px-3 py-2 text-xs font-bold text-secondary-foreground disabled:opacity-50"
+                    >
+                      {deciding ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />} Approve
+                    </button>
+                    {drawerUser.approval_status === "pending" && (
+                      <button
+                        onClick={() => decideSignups([drawerUser.user_id], false)}
+                        disabled={deciding}
+                        className="flex-1 rounded-lg border border-destructive/40 bg-background px-3 py-2 text-xs font-semibold text-destructive disabled:opacity-50"
+                      >
+                        Reject
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="rounded-lg border border-border bg-background/50 p-3">
                 <div className="flex items-center justify-between mb-2">

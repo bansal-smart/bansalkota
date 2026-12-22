@@ -111,7 +111,9 @@ const SignupPage = () => {
       return;
     }
 
-    toast.success("Verification email sent! Check your inbox.");
+    toast.success("Verification email sent! Check your inbox.", {
+      description: "Your account will be activated once our team approves your registration.",
+    });
     navigate(`/verify-email?email=${encodeURIComponent(form.email)}`);
   };
 

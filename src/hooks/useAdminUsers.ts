@@ -14,6 +14,8 @@ export type AdminUserRow = {
   is_suspended: boolean;
   created_at: string;
   email: string | null;
+  /** Self-signups start "pending" until approved (see set_signup_approval). */
+  approval_status: "pending" | "approved" | "rejected";
   role: "student" | "center_admin" | "admin" | "super_admin" | "no_role";
 };
 
@@ -23,10 +25,13 @@ const fetchAdminUsers = async (filter: string, search: string, page: number, pag
   let query = supabase
     .from("profiles")
     .select(
-      "user_id, full_name, phone, avatar_url, country, city, target_exam, plan, is_suspended, created_at",
+      "user_id, full_name, phone, avatar_url, country, city, target_exam, plan, is_suspended, created_at, approval_status",
       { count: "exact" },
     )
     .order("created_at", { ascending: false });
+
+  // Approval queue filters run in the database so counts and paging are exact.
+  if (filter === "pending" || filter === "rejected") query = query.eq("approval_status", filter);
 
   if (search) query = query.or(`full_name.ilike.%${search}%,phone.ilike.%${search}%`);
 
@@ -55,18 +60,19 @@ const fetchAdminUsers = async (filter: string, search: string, page: number, pag
     }
   });
 
-  // No user_roles row is a real data gap (e.g. a signup that never finished
-  // granting a role), not a student by default — defaulting it to "student"
-  // silently mislabels these accounts and makes them invisible on the
-  // Students tab (which requires an explicit role='student' row).
+  // No user_roles row means the account has not been granted a role: normally a
+  // self-signup still waiting for approval (approval_status = 'pending'), which
+  // only gets the 'student' role when approved. Never default it to "student".
   const merged: AdminUserRow[] = (profiles ?? []).map((p) => ({
     ...p,
+    approval_status: (p.approval_status ?? "approved") as AdminUserRow["approval_status"],
     email: null,
     role: roleByUser.get(p.user_id) ?? "no_role",
   }));
 
   const visibleMerged = merged.filter((u) => u.role !== "super_admin");
-  const filtered = filter === "all" ? visibleMerged : visibleMerged.filter((u) => u.role === filter);
+  const isStatusFilter = filter === "all" || filter === "pending" || filter === "rejected";
+  const filtered = isStatusFilter ? visibleMerged : visibleMerged.filter((u) => u.role === filter);
   const superAdminCount = merged.length - visibleMerged.length;
   return { rows: filtered, total: Math.max(0, (count ?? 0) - superAdminCount) };
 };

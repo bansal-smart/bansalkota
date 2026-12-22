@@ -36,6 +36,35 @@ the `has_role` security-definer RPC against `user_roles`.
 `teacher`/`mentor` remain as unused values in the `app_role` Postgres enum (Postgres
 can't drop enum values in place cheaply; harmless since nothing assigns them anymore).
 
+## Signup approval (2026-12-22)
+
+Self-registered accounts (email signup, Google, phone-OTP → `/signup`) **do not become
+students on signup**. `handle_new_user` creates their profile with
+**`profiles.approval_status = 'pending'`**, no `user_roles` row and no free-course
+enrollment. They appear in **Users** ("Pending approval" filter, with a count badge),
+not in **Students**, and on sign-in `ProtectedRoute` sends them to `/pending-approval`
+(polls every 30s and forwards to `/dashboard` once approved).
+
+- **Who approves:** admin / super admin (Users page: drawer or bulk select), and the
+  **centre admin of the centre the student picked at signup** (panel at the top of
+  their Students tab; needs `students` edit permission, so view-only centre sub-roles
+  can't). Signups with no centre can only be approved by admin/super admin.
+- **Approve** (`set_signup_approval(ids, true)`) → `approved`, grants `student` (only if
+  the account has no role), enrolls free class courses. **Reject** → `rejected`; the
+  account is kept and can be approved later.
+- **Granting any role approves the account** (trigger `trg_user_roles_approve_profile`).
+  That is why admin-created students (bulk-import, cbt-bulk-setup, school onboarding,
+  `center-create-student`) and staff stay approved without edge-function changes, and
+  why "Change role → student" on the Users page also works as approve. Any new
+  account-creation path **must insert a role** or the account stays pending.
+- **No self-approval:** trigger `trg_profiles_guard_approval` rejects changes to
+  `approval_*` columns unless the caller is the service role, an admin, or permitted
+  centre staff. Existing accounts were backfilled to `approved`.
+- **Students list** filters `approval_status = 'approved'`. Pending users have no
+  enrollments, so course content is locked server-side too. A pending user can still
+  buy from the public e-store (guest checkout); the purchase is kept and works once
+  approved.
+
 ## Multi-Centre / HQ model (in design, 2026-07-06)
 
 Bansal runs on a **franchise model**: independent operators buy a Bansal franchise and

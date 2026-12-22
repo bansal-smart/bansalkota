@@ -8,6 +8,8 @@ import { toast } from "sonner";
 import { describeSignInError } from "@/lib/authErrors";
 
 export type UserRole = "student" | "center_admin" | "admin" | "super_admin";
+/** Signup approval state from profiles.approval_status (null = unknown / no profile). */
+export type ApprovalStatus = "pending" | "approved" | "rejected";
 
 interface AuthContextValue {
   session: Session | null;
@@ -33,6 +35,11 @@ interface AuthContextValue {
    * redirects while role data is still loading.
    */
   roleReady: boolean;
+  /**
+   * Self-signups start as "pending" until an admin or their centre admin
+   * approves them. Resolved together with `role` (ready when roleReady is).
+   */
+  approvalStatus: ApprovalStatus | null;
   loading: boolean;
   signIn: (email: string, password: string) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
@@ -51,6 +58,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [session, setSession] = useState<Session | null>(null);
   const [role, setRole] = useState<UserRole | null>(null);
   const [roleReady, setRoleReady] = useState(false);
+  const [approvalStatus, setApprovalStatus] = useState<ApprovalStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const setStoreUser = useAppStore((s) => s.setUser);
   const setStoreGoal = useAppStore((s) => s.setCurrentGoal);
@@ -103,18 +111,36 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     }
   }, []);
 
+  const fetchApprovalStatus = useCallback(async (userId: string): Promise<ApprovalStatus | null> => {
+    const { data, error } = await supabase
+      .from("profiles")
+      .select("approval_status")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (error) {
+      console.error("Failed to load approval status:", error);
+      return null;
+    }
+    const s = data?.approval_status;
+    return s === "pending" || s === "approved" || s === "rejected" ? s : null;
+  }, []);
+
   const checkRole = useCallback(
     async (userId: string): Promise<boolean> => {
       lastRoleUserId.current = userId;
-      const resolved = await resolveRoleFromServer(userId);
+      const [resolved, approval] = await Promise.all([
+        resolveRoleFromServer(userId),
+        fetchApprovalStatus(userId),
+      ]);
       if (lastRoleUserId.current !== userId) {
         return resolved === "admin" || resolved === "super_admin";
       }
       setRole(resolved);
+      setApprovalStatus(approval);
       setRoleReady(true);
       return resolved === "admin" || resolved === "super_admin";
     },
-    [resolveRoleFromServer],
+    [resolveRoleFromServer, fetchApprovalStatus],
   );
 
   const loadProfile = async (authUser: User) => {
@@ -166,6 +192,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     if (!u) {
       lastRoleUserId.current = null;
       setRole(null);
+      setApprovalStatus(null);
       setRoleReady(true);
       return false;
     }
@@ -195,6 +222,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       } else {
         lastRoleUserId.current = null;
         setRole(null);
+        setApprovalStatus(null);
         setRoleReady(true);
         setStoreUser(null);
       }
@@ -263,6 +291,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         isStudent,
         role,
         roleReady,
+        approvalStatus,
         loading,
         signIn,
         signOut,

@@ -92,6 +92,7 @@ const PrivacyPolicyPage = lazy(() => import("./pages/PrivacyPolicyPage"));
 const TermsOfServicePage = lazy(() => import("./pages/TermsOfServicePage"));
 const DeleteAccountPage = lazy(() => import("./pages/DeleteAccountPage"));
 const AccessDeniedPage = lazy(() => import("./pages/AccessDeniedPage"));
+const PendingApprovalPage = lazy(() => import("./pages/PendingApprovalPage"));
 const AdminSchoolsPage = lazy(() => import("./pages/AdminSchoolsPage"));
 const CbtLoginPage = lazy(() => import("./pages/CbtLoginPage"));
 const CbtLiveTestsPage = lazy(() => import("./pages/CbtLiveTestsPage"));
@@ -188,6 +189,7 @@ const App = () => (
                 <Route path="/auth/callback" element={<AuthCallbackPage />} />
                 <Route path="/auth/change-password" element={<ForceChangePasswordPage />} />
                 <Route path="/access-denied" element={<AccessDeniedPage />} />
+                <Route path="/pending-approval" element={<PendingApprovalPage />} />
                 <Route path="/unsubscribe" element={<UnsubscribePage />} />
                 <Route path="/cbt" element={<CbtLoginPage />} />
                 <Route path="/cbt/tests" element={<CbtLiveTestsPage />} />
