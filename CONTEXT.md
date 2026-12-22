@@ -60,6 +60,12 @@ not in **Students**, and on sign-in `ProtectedRoute` sends them to `/pending-app
 - **No self-approval:** trigger `trg_profiles_guard_approval` rejects changes to
   `approval_*` columns unless the caller is the service role, an admin, or permitted
   centre staff. Existing accounts were backfilled to `approved`.
+- **Signup trigger:** `on_auth_user_created` (auth.users → `handle_new_user`) had gone
+  missing in production, so self-signups got no profile at all; re-attached by
+  `20261222150000`. `handle_new_user` never raises (falls back to a minimal pending
+  profile + WARNING) because a failing trigger would block every account creation.
+  Admin creation paths must keep updating/upserting the profile on `user_id`, never a
+  bare insert.
 - **Students list** filters `approval_status = 'approved'`. Pending users have no
   enrollments, so course content is locked server-side too. A pending user can still
   buy from the public e-store (guest checkout); the purchase is kept and works once
