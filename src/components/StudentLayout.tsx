@@ -111,7 +111,7 @@ const StudentMobileNav = memo(() => {
 });
 StudentMobileNav.displayName = "StudentMobileNav";
 
-const StudentHeader = memo(({ fullName, avatarUrl }: { fullName: string; avatarUrl?: string }) => (
+const StudentHeader = memo(({ fullName, avatarUrl, onLogout }: { fullName: string; avatarUrl?: string; onLogout: () => void }) => (
   <header className="sticky top-0 z-40 flex shrink-0 items-center justify-between border-b border-border bg-card px-4 py-3 lg:px-6">
     <div className="flex items-center gap-3">
       <div className="lg:hidden">
@@ -120,6 +120,14 @@ const StudentHeader = memo(({ fullName, avatarUrl }: { fullName: string; avatarU
     </div>
     <div className="flex items-center gap-3">
       <NotificationBell />
+      {/* Sidebar (with its logout) is hidden below lg, so expose logout here on mobile */}
+      <div className="lg:hidden">
+        <LogoutButton
+          onConfirm={onLogout}
+          variant="compact"
+          className="flex items-center gap-1 rounded-md border border-border px-2 py-1.5 text-xs font-medium text-muted-foreground hover:bg-destructive/10 hover:text-destructive transition-colors"
+        />
+      </div>
       <Link to="/profile" className="flex h-8 w-8 items-center justify-center rounded-full bg-primary/10 text-xs font-bold text-primary overflow-hidden">
         {avatarUrl ? (
           <img src={avatarUrl} alt={fullName} className="h-full w-full object-cover" />
@@ -160,7 +168,7 @@ const StudentLayout = () => {
       />
 
       <div className="flex-1 flex flex-col min-h-0 min-w-0">
-        <StudentHeader fullName={fullName} avatarUrl={user?.avatar_url} />
+        <StudentHeader fullName={fullName} avatarUrl={user?.avatar_url} onLogout={handleLogout} />
 
         <main className="flex-1 min-h-0 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           <Outlet />
